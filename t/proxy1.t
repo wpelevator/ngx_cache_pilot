@@ -28,7 +28,7 @@ our $config = <<'_EOC_';
     }
 
     location = /etc/passwd {
-        root               /;
+        alias /etc/passwd;
     }
 _EOC_
 

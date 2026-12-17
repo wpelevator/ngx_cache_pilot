@@ -51,6 +51,7 @@ typedef struct {
     ngx_http_handler_pt           handler;
     ngx_http_handler_pt           original_handler;
     ngx_uint_t                    protocol;
+    ngx_uint_t                    upstream_mask;
 
     ngx_uint_t                    resptype;
     ngx_flag_t                    resptype_configured;
@@ -91,6 +92,7 @@ typedef enum {
 typedef struct {
     ngx_uint_t                    purge_path;
     ngx_uint_t                    decline_reason;
+    ngx_flag_t                    error_cleared;
     ngx_uint_t                    purged_exact_hard;
     ngx_uint_t                    purged_exact_soft;
     ngx_uint_t                    purged_wildcard_hard;

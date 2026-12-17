@@ -32,7 +32,7 @@ our $config = <<'_EOC_';
     }
 
     location = /etc/passwd {
-        root               /;
+        alias /etc/passwd;
     }
 _EOC_
 
@@ -48,7 +48,7 @@ our $config_purge_all = <<'_EOC_';
     }
 
     location = /etc/passwd {
-        root               /;
+        alias /etc/passwd;
     }
 _EOC_
 

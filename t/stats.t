@@ -51,7 +51,7 @@ our $config = <<'_EOC_';
     }
 
     location = /etc/passwd {
-        root /;
+        alias /etc/passwd;
     }
 
     location = /_stats {
