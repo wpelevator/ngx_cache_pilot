@@ -99,6 +99,7 @@ ngx_http_cache_pilot_protocol_attach(ngx_conf_t *cf,
                                      ngx_http_core_loc_conf_t *clcf,
                                      void *protocol_loc_conf,
                                      ngx_http_cache_pilot_protocol_t *protocol,
+                                     ngx_flag_t has_pass,
                                      ngx_http_handler_pt prev_original_handler);
 
 # if (NGX_HTTP_FASTCGI)
@@ -155,6 +156,8 @@ ngx_http_cache_pilot_mark_node_deleted(ngx_http_file_cache_t *cache,
                                        ngx_http_file_cache_node_t *node);
 static void
 ngx_http_cache_pilot_release_updating(ngx_http_cache_t *c);
+static ngx_int_t
+ngx_http_cache_pilot_clear_error(ngx_http_request_t *r);
 static ngx_http_file_cache_node_t *
 ngx_http_cache_pilot_lookup(ngx_http_file_cache_t *cache, u_char *key);
 static ngx_int_t
@@ -1337,17 +1340,16 @@ ngx_http_cache_pilot_protocol_attach(ngx_conf_t *cf,
                                      ngx_http_core_loc_conf_t *clcf,
                                      void *protocol_loc_conf,
                                      ngx_http_cache_pilot_protocol_t *protocol,
+                                     ngx_flag_t has_pass,
                                      ngx_http_handler_pt prev_original_handler) {
     ngx_http_cache_pilot_conf_t  *protocol_conf;
     ngx_flag_t                    has_cache_key;
     ngx_flag_t                    has_cache;
-    ngx_flag_t                    has_pass;
 
     protocol_conf = ngx_http_cache_pilot_protocol_conf_slot(conf, protocol);
     has_cache_key = ngx_http_cache_pilot_complex_value_set(
                         protocol->cache_key(protocol_loc_conf));
     has_cache = protocol->has_cache(protocol_loc_conf);
-    has_pass = protocol->has_pass(protocol_loc_conf);
 
     if (!has_pass && !has_cache && !has_cache_key) {
         if (!protocol_conf->configured || clcf->name.len == 0) {
@@ -1355,17 +1357,19 @@ ngx_http_cache_pilot_protocol_attach(ngx_conf_t *cf,
         }
     }
 
-    if (!protocol_conf->configured && !has_pass) {
+    if (!protocol_conf->configured && !has_pass
+            && !(has_cache && has_cache_key)) {
         return NGX_CONF_OK;
     }
 
     conf->conf = protocol_conf;
     conf->protocol = protocol->id;
 
-    if (!protocol_conf->configured && prev_original_handler != NULL) {
+    if (clcf->handler == ngx_http_cache_pilot_access_handler
+            && prev_original_handler != NULL) {
         conf->original_handler = prev_original_handler;
-    } else if (clcf->handler == ngx_http_cache_pilot_access_handler
-               && prev_original_handler != NULL) {
+    } else if (clcf->noname && !protocol_conf->configured
+               && clcf->handler == NULL && prev_original_handler != NULL) {
         conf->original_handler = prev_original_handler;
     } else {
         conf->original_handler = clcf->handler;
@@ -3017,12 +3021,68 @@ ngx_http_cache_pilot_handler(ngx_http_request_t *r) {
     }
 }
 
-ngx_int_t
-ngx_http_cache_pilot_exact_purge(ngx_http_request_t *r) {
+/*
+ * NGINX can keep an upstream error (an intercepted status with error_page, or
+ * a cached 502/504) as a state of the node in the keys zone.  While it is
+ * valid, ngx_http_file_cache_open() returns that status (c->error) instead of
+ * opening any file underneath it.  Clear the error state so a second open can
+ * purge any remaining file or treat a memory-only error node as cleared.
+ */
+static ngx_int_t
+ngx_http_cache_pilot_clear_error(ngx_http_request_t *r) {
     ngx_http_file_cache_t  *cache;
     ngx_http_cache_t       *c;
+    ngx_int_t               rc;
 
-    switch (ngx_http_file_cache_open(r)) {
+    c = r->cache;
+    if (c == NULL || c->node == NULL) {
+        return NGX_DECLINED;
+    }
+
+    cache = c->file_cache;
+    rc = NGX_DECLINED;
+
+    ngx_shmtx_lock(&cache->shpool->mutex);
+
+    if (c->node->error) {
+        c->node->error = 0;
+        c->node->valid_sec = 0;
+        c->node->valid_msec = 0;
+        rc = NGX_OK;
+    }
+
+    ngx_shmtx_unlock(&cache->shpool->mutex);
+
+    c->error = 0;
+    c->valid_sec = 0;
+    c->valid_msec = 0;
+
+    return rc;
+}
+
+ngx_int_t
+ngx_http_cache_pilot_exact_purge(ngx_http_request_t *r) {
+    ngx_http_file_cache_t              *cache;
+    ngx_http_cache_t                   *c;
+    ngx_http_cache_pilot_request_ctx_t *ctx;
+    ngx_int_t                           orc;
+
+    ctx = ngx_http_cache_pilot_get_request_ctx(r);
+    if (ctx == NULL) {
+        return NGX_ERROR;
+    }
+
+    orc = ngx_http_file_cache_open(r);
+
+    if (r->cache->error != 0 && orc == (ngx_int_t) r->cache->error) {
+        if (ngx_http_cache_pilot_clear_error(r) == NGX_OK) {
+            ctx->error_cleared = 1;
+        }
+
+        orc = ngx_http_file_cache_open(r);
+    }
+
+    switch (orc) {
     case NGX_OK:
     case NGX_HTTP_CACHE_STALE:
 #  if (nginx_version >= 8001) \
@@ -3031,6 +3091,11 @@ ngx_http_cache_pilot_exact_purge(ngx_http_request_t *r) {
 #  endif
         break;
     case NGX_DECLINED:
+        if (ctx->error_cleared) {
+            ngx_http_cache_pilot_record_purge_request(
+                r, NGX_HTTP_CACHE_PILOT_PURGE_STATS_EXACT, 0);
+            return NGX_OK;
+        }
         ngx_http_cache_pilot_set_decline_reason(
             r, NGX_HTTP_CACHE_PILOT_DECLINE_NOT_FOUND);
         return NGX_DECLINED;
@@ -3047,6 +3112,12 @@ ngx_http_cache_pilot_exact_purge(ngx_http_request_t *r) {
 
     if (ngx_http_cache_pilot_delete_opened_file(cache, c, r->connection->log)
             == NGX_DECLINED) {
+        ngx_http_cache_pilot_release_updating(c);
+        if (ctx->error_cleared) {
+            ngx_http_cache_pilot_record_purge_request(
+                r, NGX_HTTP_CACHE_PILOT_PURGE_STATS_EXACT, 0);
+            return NGX_OK;
+        }
         ngx_http_cache_pilot_set_decline_reason(
             r, NGX_HTTP_CACHE_PILOT_DECLINE_NOT_FOUND);
         return NGX_DECLINED;
@@ -3139,8 +3210,23 @@ ngx_http_cache_pilot_exact_purge_soft(ngx_http_request_t *r) {
     ngx_str_t                        key_text;
     ngx_uint_t                       ki;
     ngx_flag_t                       saw_updating;
+    ngx_http_cache_pilot_request_ctx_t *ctx;
+
+    ctx = ngx_http_cache_pilot_get_request_ctx(r);
+    if (ctx == NULL) {
+        return NGX_ERROR;
+    }
 
     cache_open_state = ngx_http_file_cache_open(r);
+
+    if (r->cache->error != 0
+            && cache_open_state == (ngx_int_t) r->cache->error) {
+        if (ngx_http_cache_pilot_clear_error(r) == NGX_OK) {
+            ctx->error_cleared = 1;
+        }
+
+        cache_open_state = ngx_http_file_cache_open(r);
+    }
 
     switch (cache_open_state) {
     case NGX_OK:
@@ -3151,6 +3237,11 @@ ngx_http_cache_pilot_exact_purge_soft(ngx_http_request_t *r) {
 #  endif
         break;
     case NGX_DECLINED:
+        if (ctx->error_cleared) {
+            ngx_http_cache_pilot_record_purge_request(
+                r, NGX_HTTP_CACHE_PILOT_PURGE_STATS_EXACT, 1);
+            return NGX_OK;
+        }
         ngx_http_cache_pilot_set_decline_reason(
             r, NGX_HTTP_CACHE_PILOT_DECLINE_NOT_FOUND);
         return NGX_DECLINED;
@@ -3177,6 +3268,12 @@ ngx_http_cache_pilot_exact_purge_soft(ngx_http_request_t *r) {
 
     if (!c->node->exists) {
         ngx_shmtx_unlock(&cache->shpool->mutex);
+        ngx_http_cache_pilot_release_updating(c);
+        if (ctx->error_cleared) {
+            ngx_http_cache_pilot_record_purge_request(
+                r, NGX_HTTP_CACHE_PILOT_PURGE_STATS_EXACT, 1);
+            return NGX_OK;
+        }
         ngx_http_cache_pilot_set_decline_reason(
             r, NGX_HTTP_CACHE_PILOT_DECLINE_NOT_FOUND);
         return NGX_DECLINED;
@@ -3190,11 +3287,18 @@ ngx_http_cache_pilot_exact_purge_soft(ngx_http_request_t *r) {
      */
     rc = ngx_http_cache_pilot_soft_header(&c->file.name, r->connection->log);
     if (rc == NGX_DECLINED) {
+        if (ctx->error_cleared) {
+            ngx_http_cache_pilot_release_updating(c);
+            ngx_http_cache_pilot_record_purge_request(
+                r, NGX_HTTP_CACHE_PILOT_PURGE_STATS_EXACT, 1);
+            return NGX_OK;
+        }
         ngx_http_cache_pilot_set_decline_reason(
             r, NGX_HTTP_CACHE_PILOT_DECLINE_NOT_FOUND);
     }
 
     if (rc != NGX_OK) {
+        ngx_http_cache_pilot_release_updating(c);
         return rc;
     }
 
@@ -3826,6 +3930,13 @@ ngx_http_cache_pilot_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child) {
     ngx_http_cache_pilot_conf_t      *prev_protocol_conf;
     ngx_str_t                        *header;
     ngx_uint_t                        resptype;
+    ngx_flag_t                        has_local_purge_handler;
+    ngx_flag_t                        has_matching_upstream_purge;
+    ngx_flag_t                        has_matching_cache_purge;
+    ngx_flag_t                        has_pass;
+    ngx_uint_t                        cache_mask;
+    ngx_http_complex_value_t         *cache_key;
+    char                             *attach_rc;
 
     clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
     pmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_cache_pilot_module);
@@ -3866,32 +3977,112 @@ ngx_http_cache_pilot_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child) {
         ngx_str_set(header, "Cache-Tag");
     }
 
+    has_local_purge_handler = (conf->conf != NGX_CONF_UNSET_PTR);
+    conf->upstream_mask = 0;
+    cache_mask = 0;
+
     for (protocol = ngx_http_cache_pilot_protocols;
             protocol->module != NULL;
             protocol++) {
+        void *protocol_loc_conf;
+
         protocol_conf = ngx_http_cache_pilot_protocol_conf_slot(conf, protocol);
         prev_protocol_conf = ngx_http_cache_pilot_protocol_conf_slot(prev,
                              protocol);
 
+        if (protocol_conf->enable == 1) {
+            has_local_purge_handler = 1;
+        }
+
         ngx_http_cache_pilot_merge_conf(protocol_conf, prev_protocol_conf);
 
-        if (protocol_conf->enable) {
-            return ngx_http_cache_pilot_protocol_attach(
-                       cf, conf, clcf, protocol->config_loc_conf(cf), protocol,
-                       prev->original_handler);
+        protocol_loc_conf = protocol->config_loc_conf(cf);
+        if (protocol->has_pass(protocol_loc_conf)) {
+            conf->upstream_mask |= (1U << protocol->id);
+        }
+
+        cache_key = protocol->cache_key(protocol_loc_conf);
+        if (protocol->has_cache(protocol_loc_conf)
+                && ngx_http_cache_pilot_complex_value_set(cache_key)) {
+            cache_mask |= (1U << protocol->id);
         }
     }
 
-    ngx_conf_merge_ptr_value(conf->conf, prev->conf, NULL);
-    ngx_conf_merge_uint_value(conf->protocol, prev->protocol,
-                              NGX_HTTP_CACHE_PILOT_PROTOCOL_UNSET);
-
-    if (conf->handler == NULL) {
-        conf->handler = prev->handler;
+    /* An "if" copies the parent's upstreams; prefer its own *_pass. */
+    if (clcf->noname && (conf->upstream_mask & ~prev->upstream_mask)) {
+        conf->upstream_mask &= ~prev->upstream_mask;
     }
 
-    if (conf->original_handler == NULL) {
-        conf->original_handler = prev->original_handler;
+    has_matching_upstream_purge = 0;
+    has_matching_cache_purge = 0;
+    for (protocol = ngx_http_cache_pilot_protocols;
+            protocol->module != NULL;
+            protocol++) {
+        protocol_conf = ngx_http_cache_pilot_protocol_conf_slot(conf, protocol);
+        if (!protocol_conf->enable) {
+            continue;
+        }
+
+        if (conf->upstream_mask & (1U << protocol->id)) {
+            has_matching_upstream_purge = 1;
+        }
+
+        if (cache_mask & (1U << protocol->id)) {
+            has_matching_cache_purge = 1;
+        }
+    }
+
+    /*
+     * A matching upstream wins, then an explicit local directive.  A location
+     * without an upstream or a local directive prefers a matching cache
+     * protocol before falling back to an inherited purge.
+     */
+    for (protocol = ngx_http_cache_pilot_protocols;
+            protocol->module != NULL;
+            protocol++) {
+        protocol_conf = ngx_http_cache_pilot_protocol_conf_slot(conf, protocol);
+        has_pass = (conf->upstream_mask & (1U << protocol->id)) != 0;
+
+        if (protocol_conf->enable
+                && (has_pass
+                    || (!has_matching_upstream_purge
+                        && protocol_conf->configured == 1)
+                    || (conf->upstream_mask == 0 && !has_local_purge_handler
+                        && (clcf->noname
+                            ? (prev->protocol == protocol->id)
+                            : ((cache_mask & (1U << protocol->id))
+                               || !has_matching_cache_purge))))) {
+            attach_rc = ngx_http_cache_pilot_protocol_attach(
+                            cf, conf, clcf, protocol->config_loc_conf(cf),
+                            protocol, has_pass, prev->original_handler);
+            if (attach_rc != NGX_CONF_OK) {
+                return attach_rc;
+            }
+            if (conf->conf != NGX_CONF_UNSET_PTR) {
+                return NGX_CONF_OK;
+            }
+        }
+    }
+
+    if (conf->upstream_mask == 0) {
+        ngx_conf_merge_ptr_value(conf->conf, prev->conf, NULL);
+        ngx_conf_merge_uint_value(conf->protocol, prev->protocol,
+                                  NGX_HTTP_CACHE_PILOT_PROTOCOL_UNSET);
+
+        if (conf->handler == NULL) {
+            conf->handler = prev->handler;
+        }
+
+        if (conf->original_handler == NULL) {
+            conf->original_handler = prev->original_handler;
+        }
+    } else {
+        if (conf->conf == NGX_CONF_UNSET_PTR) {
+            conf->conf = NULL;
+        }
+        if (conf->protocol == NGX_CONF_UNSET_UINT) {
+            conf->protocol = NGX_HTTP_CACHE_PILOT_PROTOCOL_UNSET;
+        }
     }
 
     return NGX_CONF_OK;

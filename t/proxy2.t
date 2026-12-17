@@ -30,7 +30,7 @@ our $config = <<'_EOC_';
     }
 
     location = /etc/passwd {
-        root               /;
+        alias /etc/passwd;
     }
 _EOC_
 
@@ -45,7 +45,7 @@ our $config_allowed = <<'_EOC_';
     }
 
     location = /etc/passwd {
-        root               /;
+        alias /etc/passwd;
     }
 _EOC_
 
@@ -206,7 +206,7 @@ qr/\[(warn|error|crit|alert|emerg)\]/
     }
 
     location = /etc/passwd {
-        root               /;
+        alias /etc/passwd;
     }
 --- request
 PURGE /proxy/passwd
@@ -233,7 +233,7 @@ qr/\[(warn|error|crit|alert|emerg)\]/
     }
 
     location = /etc/passwd {
-        root               /;
+        alias /etc/passwd;
     }
 --- request
 PURGE /proxy/passwd
