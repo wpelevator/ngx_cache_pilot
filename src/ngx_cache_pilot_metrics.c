@@ -341,12 +341,18 @@ ngx_http_cache_pilot_write_json(u_char *p, u_char *last,
                              "\"max_size\":%O,"
                              "\"last_bootstrap_at\":%T,"
                              "\"last_updated_at\":%T,"
+                             "\"entries\":%ui,"
+                             "\"free_bytes\":%uz,"
+                             "\"incomplete\":%s,"
                              "\"backend\":\"%s\"",
                              ngx_http_cache_pilot_index_state_str(s->index_state),
                              s->index_state,
                              s->index_max_size,
                              s->index_last_bootstrap_at,
                              s->index_last_updated_at,
+                             s->index_stats.entries,
+                             s->index_stats.free_bytes,
+                             s->index_stats.incomplete ? "true" : "false",
                              "shm");
 
             if (s->index_not_ready_reason != NULL) {
@@ -492,6 +498,42 @@ ngx_http_cache_pilot_write_prometheus(u_char *p, u_char *last,
         p = ngx_slprintf(p, last,
                          "nginx_cache_pilot_index_last_updated_at_seconds{zone=\"%V\"} %T\n",
                          &s->name, s->index_last_updated_at);
+    }
+
+    p = ngx_slprintf(p, last,
+                     "# HELP nginx_cache_pilot_index_entries Number of files in the cache index\n"
+                     "# TYPE nginx_cache_pilot_index_entries gauge\n");
+    for (i = 0; i < nzones; i++) {
+        s = &snaps[i];
+        if (s->has_index) {
+            p = ngx_slprintf(p, last,
+                             "nginx_cache_pilot_index_entries{zone=\"%V\"} %ui\n",
+                             &s->name, s->index_stats.entries);
+        }
+    }
+
+    p = ngx_slprintf(p, last,
+                     "# HELP nginx_cache_pilot_index_free_bytes Unused memory in the shared index zone, in whole pages\n"
+                     "# TYPE nginx_cache_pilot_index_free_bytes gauge\n");
+    for (i = 0; i < nzones; i++) {
+        s = &snaps[i];
+        if (s->has_index) {
+            p = ngx_slprintf(p, last,
+                             "nginx_cache_pilot_index_free_bytes{zone=\"%V\"} %uz\n",
+                             &s->name, s->index_stats.free_bytes);
+        }
+    }
+
+    p = ngx_slprintf(p, last,
+                     "# HELP nginx_cache_pilot_index_incomplete 1 if an entry was lost for lack of memory\n"
+                     "# TYPE nginx_cache_pilot_index_incomplete gauge\n");
+    for (i = 0; i < nzones; i++) {
+        s = &snaps[i];
+        if (s->has_index) {
+            p = ngx_slprintf(p, last,
+                             "nginx_cache_pilot_index_incomplete{zone=\"%V\"} %ui\n",
+                             &s->name, (ngx_uint_t) s->index_stats.incomplete);
+        }
     }
 
     p = ngx_slprintf(p, last,
@@ -706,7 +748,7 @@ ngx_http_cache_pilot_metrics_handler(ngx_http_request_t *r) {
      * 512 B base + ~1 KB per zone for JSON.
      */
     buf_size = (fmt == NGX_CACHE_PILOT_METRICS_FORMAT_PROMETHEUS)
-               ? (3072 + nzones * 2560)
+               ? (4096 + nzones * 3072)
                : (512  + nzones * 1024);
     buf_size = ngx_align(buf_size, ngx_pagesize);
 

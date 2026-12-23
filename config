@@ -30,12 +30,16 @@ $ngx_addon_dir/src/ngx_cache_pilot_index.c \
 $ngx_addon_dir/src/ngx_cache_pilot_index_store.c \
 $ngx_addon_dir/src/ngx_cache_pilot_index_runtime.c \
 $ngx_addon_dir/src/ngx_cache_pilot_metrics.c \
-$ngx_addon_dir/src/ngx_cache_pilot_walk.c"
+$ngx_addon_dir/src/ngx_cache_pilot_walk.c \
+$ngx_addon_dir/src/ngx_cache_pilot_protocols.c \
+$ngx_addon_dir/src/ngx_cache_pilot_purge.c \
+$ngx_addon_dir/src/ngx_cache_pilot_response.c"
 
 CACHE_PURGE_DEPS="$ngx_addon_dir/src/ngx_cache_pilot_index.h \
 $ngx_addon_dir/src/ngx_cache_pilot_index_store_internal.h \
 $ngx_addon_dir/src/ngx_cache_pilot_metrics.h \
-$ngx_addon_dir/src/ngx_cache_pilot_walk.h"
+$ngx_addon_dir/src/ngx_cache_pilot_walk.h \
+$ngx_addon_dir/src/ngx_cache_pilot_internal.h"
 
 NGX_CACHE_PILOT_MODULE_LIBS=
 

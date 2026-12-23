@@ -2,30 +2,32 @@
 
 ## UNRELEASED
 
-### Security
-
-- Purges and index bootstrap no longer follow symbolic links inside the cache directory (CVE-2026-108981, inherited from `ngx_cache_purge`). Previously anyone able to write to the cache directory, such as an application running as the nginx user, could make `purge_all` delete files outside it, or soft and wildcard purges modify or remove them.
-- Index bootstrap reads the whole cache key, so purging a key no longer also purges longer keys that extend it after a newline, and no longer reads cache tags from response bodies.
-
-### Upgrade notes
-
-- Cache subdirectories that are symbolic links are now skipped, and `purge_all` leaves files that are not nginx cache files in place.
-- Indexing is now enabled by default for cached locations, as documented. It uses memory from `cache_pilot_index_zone_size`; set `cache_pilot_index off;` to opt out.
-- Cache tags are now case-sensitive when deduplicated, matching how they are purged.
-- Wildcard purges walk the disk until the index is complete.
-
 ### Added
 
+- `Cache-Groups` (RFC 9875) response headers are indexed as tags, and are part of the default `cache_pilot_tag_headers`.
+- Stats report indexed entries, free index memory and whether the index lost entries.
+- README recipes for serving stale after a soft purge and for reporting `Cache-Status`.
 - CI builds, tests, and benchmarks against nginx `1.30.9` (latest stable) and `1.31.11` (latest mainline); source builds and the full `Test::Nginx` suite pass on both versions.
 
 ### Changed
 
+- A `PURGE` with a tag header that yields no tag is declined with `412` instead of being treated as a key or `purge_all` purge.
+- One worker builds the index, in batches, while serving requests, and no longer waits for the cache loader.
+- `purge_all`, wildcard and tag purges over many files run in batches, so they no longer block the worker. The request is answered when the purge is done.
+- Tag purges read the cache files when the index is incomplete, instead of being declined with `412`.
+- Wildcard purges use an ordered key index instead of scanning every entry, and ignore case like the filesystem walk.
+- The source of the main module file is split into configuration, protocol, purge and response files.
 - CI matrix covers the oldest validated nginx (`1.26.3`), latest stable (`1.30.9`), and latest mainline (`1.31.11`); intermediate `1.28.3` and `1.29.8` pins were dropped because no code special-cases those releases.
 - Default local nginx version for development, dev-image builds, and dev-image tags changed from `1.25.5` to latest mainline (`1.31.11`).
 - Corrected the documented dev image tag `ghcr.io/wpelevator/ngx-cache-pilot--dev:1.0.0-nginx-<nginx-version>` in the development workflow docs.
+- Rewrote `README.md`: deduplicated sections that had accumulated over time, added a table of contents, explained what a distro nginx ABI is and how `Vary` turns one cache key into several cache files, and stated up front how the module differs from `ngx_cache_purge` (cache tags, soft purge, indexed fanout instead of a per-purge cache-directory walk, metrics endpoint). Removed a stale note claiming the trailing purge argument is stored as a literal string; every condition is compiled as a complex value.
+- Run Launchpad publishing to `ppa:wpelevator/packages` automatically for semantic-version tag pushes and reject tags that do not match the upstream version in `debian/changelog`.
 
 ### Fixed
 
+- Entries for files removed by the cache manager are dropped from the index.
+- Entries with headers larger than a memory page can be purged after a restart.
+- Responses cached by subrequests are indexed as soon as they are stored, not when the whole request ends.
 - Reloading with an index zone too small for the cache no longer leaves nginx without worker processes.
 - Workers no longer crash-loop with `error_log ... debug` while waiting for the cache loader.
 - `cache_pilot_index` is now on by default when a cache is configured inside a `location`.
@@ -42,10 +44,17 @@
 - Document installing the module from `ppa:wpelevator/packages` in the packaged install instructions.
 - Document the minimum supported nginx version of `1.21.4`.
 
-### Changed
+### Security
 
-- Rewrote `README.md`: deduplicated sections that had accumulated over time, added a table of contents, explained what a distro nginx ABI is and how `Vary` turns one cache key into several cache files, and stated up front how the module differs from `ngx_cache_purge` (cache tags, soft purge, indexed fanout instead of a per-purge cache-directory walk, metrics endpoint). Removed a stale note claiming the trailing purge argument is stored as a literal string; every condition is compiled as a complex value.
-- Run Launchpad publishing to `ppa:wpelevator/packages` automatically for semantic-version tag pushes and reject tags that do not match the upstream version in `debian/changelog`.
+- Purges and index bootstrap no longer follow symbolic links inside the cache directory (CVE-2026-108981, inherited from `ngx_cache_purge`). Previously anyone able to write to the cache directory, such as an application running as the nginx user, could make `purge_all` delete files outside it, or soft and wildcard purges modify or remove them.
+- Index bootstrap reads the whole cache key, so purging a key no longer also purges longer keys that extend it after a newline, and no longer reads cache tags from response bodies.
+
+### Upgrade notes
+
+- Cache subdirectories that are symbolic links are now skipped, and `purge_all` leaves files that are not nginx cache files in place.
+- Indexing is now enabled by default for cached locations, as documented. It uses memory from `cache_pilot_index_zone_size`; set `cache_pilot_index off;` to opt out.
+- Cache tags are now case-sensitive when deduplicated, matching how they are purged.
+- Wildcard purges walk the disk until the index is complete.
 
 ### Removed
 

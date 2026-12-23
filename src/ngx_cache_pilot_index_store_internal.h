@@ -42,6 +42,7 @@ struct ngx_http_cache_index_shm_zone_s {
     ngx_flag_t                     bootstrap_complete;
     /* An entry was lost, so results from this zone cannot be trusted. */
     ngx_flag_t                     incomplete;
+    ngx_uint_t                     entries;
     time_t                         last_bootstrap_at;
     time_t                         last_updated_at;
     size_t                         name_len;
@@ -57,6 +58,8 @@ struct ngx_http_cache_index_shm_file_s {
     time_t                         mtime;
     off_t                          size;
     ngx_uint_t                     tag_count;
+    /* Written by a request, not by reading the file from disk. */
+    ngx_flag_t                     live;
     size_t                         path_len;
     size_t                         key_len;
     u_char                         data[1];

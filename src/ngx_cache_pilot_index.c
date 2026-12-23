@@ -48,6 +48,7 @@ ngx_http_cache_index_request_headers(ngx_http_request_t *r, ngx_array_t **tags) 
     ngx_str_t                        *wanted;
     ngx_uint_t                        i, j;
     ngx_array_t                      *result;
+    ngx_flag_t                        present;
 
     cplcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_pilot_module);
 
@@ -64,6 +65,7 @@ ngx_http_cache_index_request_headers(ngx_http_request_t *r, ngx_array_t **tags) 
     part = &r->headers_in.headers.part;
     header = part->elts;
     wanted = cplcf->cache_tag_headers->elts;
+    present = 0;
 
     for (i = 0; ; i++) {
         if (i >= part->nelts) {
@@ -86,7 +88,10 @@ ngx_http_cache_index_request_headers(ngx_http_request_t *r, ngx_array_t **tags) 
                 continue;
             }
 
-            if (ngx_http_cache_index_extract_tokens(r->pool, header[i].value.data,
+            present = 1;
+
+            if (ngx_http_cache_index_extract_header(r->pool, &wanted[j],
+                                                    header[i].value.data,
                                                     header[i].value.len, result,
                                                     r->connection->log)
                     != NGX_OK) {
@@ -97,7 +102,12 @@ ngx_http_cache_index_request_headers(ngx_http_request_t *r, ngx_array_t **tags) 
 
     *tags = result;
 
-    return result->nelts > 0 ? NGX_OK : NGX_DECLINED;
+    if (result->nelts > 0) {
+        return NGX_OK;
+    }
+
+    /* A tag purge that names no tag must not turn into another purge. */
+    return present ? NGX_ABORT : NGX_DECLINED;
 }
 
 ngx_int_t
@@ -179,24 +189,17 @@ ngx_http_cache_index_headers_equal(ngx_array_t *left, ngx_array_t *right) {
 ngx_int_t
 ngx_http_cache_index_purge(ngx_http_request_t *r, ngx_http_file_cache_t *cache,
                            ngx_array_t *tags) {
-    ngx_http_conf_ctx_t              *http_ctx;
-    ngx_http_cache_pilot_main_conf_t *pmcf;
-    ngx_http_cache_pilot_loc_conf_t  *cplcf;
+    ngx_http_cache_pilot_main_conf_t   *pmcf;
+    ngx_http_cache_pilot_loc_conf_t    *cplcf;
     ngx_http_cache_index_zone_t        *zone;
-    ngx_http_cache_index_zone_state_t   state;
-    ngx_array_t                      *paths;
-    ngx_str_t                        *path;
-    ngx_uint_t                        i;
-    ngx_int_t                         rc, purged;
-    ngx_int_t                         soft;
-    ngx_flag_t                        reused_persisted_index;
+    ngx_int_t                           soft;
 #if (NGX_LINUX)
     ngx_http_cache_index_store_t       *reader;
+    ngx_http_cache_index_zone_state_t   state;
+    ngx_array_t                        *paths;
 #endif
 
-    http_ctx = (ngx_http_conf_ctx_t *) ngx_get_conf(ngx_cycle->conf_ctx,
-               ngx_http_module);
-    pmcf = http_ctx->main_conf[ngx_http_cache_pilot_module.ctx_index];
+    pmcf = ngx_http_get_module_main_conf(r, ngx_http_cache_pilot_module);
     if (!ngx_http_cache_index_store_configured(pmcf)) {
         ngx_http_cache_pilot_set_decline_reason(
             r, NGX_HTTP_CACHE_PILOT_DECLINE_INDEX_NOT_CONFIGURED);
@@ -219,12 +222,12 @@ ngx_http_cache_index_purge(ngx_http_request_t *r, ngx_http_file_cache_t *cache,
     }
 
 #if !(NGX_LINUX)
+    (void) tags;
+    (void) soft;
     ngx_http_cache_pilot_set_decline_reason(
         r, NGX_HTTP_CACHE_PILOT_DECLINE_UNSUPPORTED_PLATFORM);
     return NGX_DECLINED;
 #else
-    reused_persisted_index = 0;
-
     reader = ngx_http_cache_index_store_reader(pmcf, r->connection->log);
     if (reader == NULL) {
         ngx_log_error(NGX_LOG_NOTICE, r->connection->log, 0,
@@ -235,26 +238,20 @@ ngx_http_cache_index_purge(ngx_http_request_t *r, ngx_http_file_cache_t *cache,
         return NGX_DECLINED;
     }
 
-    if (ngx_http_cache_index_flush_pending((ngx_cycle_t *) ngx_cycle) != NGX_OK) {
-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "cache_tag purge continuing after pending-op flush failure");
-    }
-
     if (ngx_http_cache_index_store_get_zone_state(reader, &zone->zone_name, &state,
             r->connection->log) != NGX_OK) {
         return NGX_ERROR;
     }
 
+    /* Still being built, or an entry was lost: read the cache files instead. */
     if (!state.bootstrap_complete) {
         ngx_log_error(NGX_LOG_NOTICE, r->connection->log, 0,
-                      "cache_tag purge skipped because index zone \"%V\" is not ready",
+                      "cache_tag purge scanning zone \"%V\", its index is not complete",
                       &zone->zone_name);
-        ngx_http_cache_pilot_set_decline_reason(
-            r, NGX_HTTP_CACHE_PILOT_DECLINE_INDEX_NOT_READY);
-        return NGX_DECLINED;
+        return ngx_http_cache_pilot_purge_scanned_tags(r, cache, zone, tags,
+                soft);
     }
 
-    reused_persisted_index = 1;
     ngx_log_error(NGX_LOG_NOTICE, r->connection->log, 0,
                   "cache_tag request reusing persisted index for zone \"%V\"",
                   &zone->zone_name);
@@ -265,49 +262,8 @@ ngx_http_cache_index_purge(ngx_http_request_t *r, ngx_http_file_cache_t *cache,
         return NGX_ERROR;
     }
 
-    purged = 0;
-    path = paths->elts;
-    for (i = 0; i < paths->nelts; i++) {
-        rc = ngx_http_cache_pilot_by_path(cache, &path[i], soft,
-                                          r->connection->log);
-        if (rc == NGX_OK) {
-            purged++;
-        } else if (rc != NGX_DECLINED) {
-            return NGX_ERROR;
-        }
-
-        if (rc == NGX_OK && soft) {
-            continue;
-        }
-
-        if (rc == NGX_OK || rc == NGX_DECLINED) {
-            if (ngx_http_cache_index_store_delete_file(reader,
-                    &zone->zone_name, &path[i], r->connection->log) != NGX_OK) {
-                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                              "cache_tag purge continuing after shm index delete failure");
-            }
-        }
-    }
-
-    rc = purged > 0 ? NGX_OK : NGX_DECLINED;
-    if (rc == NGX_DECLINED) {
-        ngx_http_cache_pilot_set_decline_reason(
-            r, NGX_HTTP_CACHE_PILOT_DECLINE_NOT_FOUND);
-    }
-
-    if (rc == NGX_OK) {
-        ngx_http_cache_pilot_record_response_purge(r,
-                NGX_HTTP_CACHE_PILOT_PURGE_STATS_TAG,
-                soft,
-                purged);
-
-        if (reused_persisted_index) {
-            ngx_http_cache_pilot_set_response_path(r,
-                                                   NGX_HTTP_CACHE_PILOT_PURGE_PATH_REUSED_PERSISTED_INDEX);
-        }
-    }
-
-    return rc;
+    return ngx_http_cache_pilot_purge_indexed_tags(r, cache, zone, reader,
+            paths, soft);
 #endif
 }
 

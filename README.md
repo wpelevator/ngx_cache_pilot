@@ -6,7 +6,7 @@
 
 `ngx_cache_pilot` is an nginx module that purges cached pages from [`fastcgi_cache`](https://nginx.org/en/docs/http/ngx_http_fastcgi_module.html), [`proxy_cache`](https://nginx.org/en/docs/http/ngx_http_proxy_module.html), [`scgi_cache`](https://nginx.org/en/docs/http/ngx_http_scgi_module.html), and [`uwsgi_cache`](https://nginx.org/en/docs/http/ngx_http_uwsgi_module.html). It is a fork of [`ngx_cache_purge`](https://github.com/nginx-modules/ngx_cache_purge).
 
-It works at two points in a cached response's life. When nginx stores a response, the module reads the tag headers your upstream sent (`Cache-Tag` or `Surrogate-Key`) and indexes the cache file under those tags and under its cache key. When a `PURGE` arrives, that index lets you purge by:
+It works at two points in a cached response's life. When nginx stores a response, the module reads the tag headers your upstream sent (`Cache-Tag`, `Surrogate-Key` or `Cache-Groups`) and indexes the cache file under those tags and under its cache key. When a `PURGE` arrives, that index lets you purge by:
 
 - **exact cache key**: the page you just published, including every `Vary` variant of it
 - **wildcard key**: everything under `/articles/2026/*`
@@ -71,7 +71,7 @@ Deleting a hot object drops every visitor onto a cold miss until the upstream an
 
 - nginx `1.21.4` or newer. The module uses `ngx_rbtree_data()`, which older releases do not provide.
 - nginx must be built with HTTP cache support. Adding this module to a `--without-http-cache` configure run fails immediately.
-- `--with-threads` is strongly recommended. With it, wildcard purge scans run in an nginx thread pool. Without it they run synchronously and block the event loop.
+- `--with-threads` is recommended. With it, wildcard purge scans run in an nginx thread pool. Without it they run on the event loop in batches of 100 files, as `purge_all` and tag scans always do.
 - Cache-tag and cache-key indexing require Linux. Exact and wildcard key purge and soft purge work anywhere nginx does.
 - A dynamic build of this module still needs the nginx cache modules it integrates with (`ngx_http_proxy_module`, `ngx_http_fastcgi_module`, `ngx_http_scgi_module`, `ngx_http_uwsgi_module`). If your distribution ships those as separate dynamic modules, load them before this one.
 
@@ -265,9 +265,19 @@ To purge, send a normal `PURGE` request to a purge-enabled location with one or 
 
 A `PURGE` request to a tag-enabled location that carries no tag headers falls back to ordinary key-based purging.
 
-Tags are case-sensitive. They are read from the upstream response, including headers hidden from clients with `proxy_hide_header`, and from headers nginx adds. After a restart the index is rebuilt from the cache files, which hold the upstream headers only.
+Tags are case-sensitive. They are read from the upstream response, including headers hidden from clients with `proxy_hide_header`, and from headers nginx adds. Cache files hold the upstream headers only, so tags that nginx adds (`add_header`) are not seen when the index is rebuilt after a restart, or while a tag purge reads the files because the index is incomplete. Send tags that must always be purgeable from the upstream.
 
-Tag purges are declined until the index for the zone is complete. Index-maintenance failures are logged and do not turn an otherwise successful purge into a `500`.
+A `PURGE` that carries a tag header with no usable tag, such as an unquoted `Cache-Groups` value, is declined with `412`. It is never treated as another kind of purge.
+
+While the index for the zone is incomplete (still being built, or out of memory), tag purges read the tags from every cache file instead. That is slower and the response reports `filesystem-fallback`. Index-maintenance failures are logged and do not turn an otherwise successful purge into a `500`.
+
+`Cache-Groups` ([RFC 9875](https://www.rfc-editor.org/rfc/rfc9875.html)) is read as the RFC defines it, a list of quoted strings: `Cache-Groups: "article-42", "front page"`. Purge a group with the same syntax, `curl -X PURGE -H 'Cache-Groups: "article-42"' …`. Groups are matched like tags, across the whole cache zone rather than per origin, and the `Cache-Group-Invalidation` response header is not acted on.
+
+**Who can purge what.** A tag or group purge covers the whole cache zone the purge location uses, whatever the URL or virtual host of the entries. Anyone allowed to purge through one location can purge tags of every site sharing that zone. Give sites that must not affect each other separate zones.
+
+### Large purges
+
+Purges covering many files (`purge_all`, wildcard and tag purges) work through them 100 at a time, so the worker keeps serving other requests. The purge request is answered when all of them are done: allow for that in the purge client's timeout.
 
 ### Soft purge
 
@@ -284,9 +294,37 @@ proxy_cache_lock on;
 proxy_cache_use_stale updating;
 ```
 
+### Serving stale while an entry is refreshed
+
+With these settings a soft purge costs visitors nothing: the next request gets the old copy at once, and one background request fetches the new one.
+
+```nginx
+proxy_cache_use_stale         updating error timeout;
+proxy_cache_background_update on;
+proxy_cache_lock              on;
+```
+
+### Reporting `Cache-Status`
+
+nginx can report what the cache did in the [`Cache-Status`](https://www.rfc-editor.org/rfc/rfc9211.html) response header. No module support is needed:
+
+```nginx
+map $upstream_cache_status $cache_status {
+    HIT         "nginx; hit";
+    STALE       "nginx; hit; detail=stale";
+    UPDATING    "nginx; hit; detail=updating";
+    MISS        "nginx; fwd=miss";
+    BYPASS      "nginx; fwd=bypass";
+    EXPIRED     "nginx; fwd=stale";
+    REVALIDATED "nginx; fwd=stale; fwd-status=304";
+}
+
+add_header Cache-Status $cache_status;
+```
+
 ### Purge responses
 
-Purges are idempotent. If nothing matched, the module returns a normal successful purge response with zero `purged` counters. This is a breaking change from older releases, which returned `412 Precondition Failed` on a miss. Operational declines still fail, including an index that is not ready, an unregistered zone, or an unsupported platform, so automation can tell an empty cache apart from a purge path that could not run.
+Purges are idempotent. If nothing matched, the module returns a normal successful purge response with zero `purged` counters. This is a breaking change from older releases, which returned `412 Precondition Failed` on a miss. Operational declines still fail, including an unregistered zone, or an unsupported platform, so automation can tell an empty cache apart from a purge path that could not run.
 
 JSON responses report how many entries were removed or expired, bucketed by purge type (`exact`, `wildcard`, `tag`, `all`) and mode (`hard`, `soft`), plus a `cache_pilot.purge_path` naming the route the purge took: `exact-key-fanout`, `key-prefix-index`, `reused-persisted-index`, or `filesystem-fallback`. `reused-persisted-index` means the request reused index state already built during this nginx lifetime. Nothing is persisted to disk.
 
@@ -353,7 +391,7 @@ Index the cache used by this purge-enabled location, which enables tag purges, e
 ### `cache_pilot_tag_headers`
 
 - **syntax**: `cache_pilot_tag_headers <header> [header ...]`
-- **default**: `Surrogate-Key Cache-Tag`
+- **default**: `Surrogate-Key Cache-Tag Cache-Groups`
 - **context**: `http`, `server`, `location`
 
 Headers used both to extract tags from cached responses and to match tags on purge requests. Every location sharing a cache zone must configure the same list.
@@ -379,7 +417,7 @@ The endpoint sends `Cache-Control: no-store` and supports two formats:
 | Default, `?format=json`, or `Accept: application/json`                               | JSON            | `application/json`          |
 | `?format=prometheus`, `Accept: text/plain`, or `Accept: application/openmetrics-text` | Prometheus text | `text/plain; version=0.0.4` |
 
-Index readiness gates tag purges, so this endpoint is what deploy or purge automation should poll before it starts issuing purges.
+Until the index is ready, tag and wildcard purges read the cache files, so automation that wants fast purges can poll this endpoint first.
 
 **JSON structure** (live output, `zones` truncated to one entry):
 
@@ -424,6 +462,7 @@ Index readiness gates tag purges, so this endpoint is what deploy or purge autom
 - `zones.<zone>.max_size` is the configured nginx cache zone limit. `index.max_size` is the `cache_pilot_index_zone_size` limit.
 - `index.last_bootstrap_at` and `index.last_updated_at` are Unix epoch timestamps for the last completed bootstrap and the last index mutation.
 - `index.state_code` is `0=disabled`, `1=configured`, `2=ready`. When configured but not ready, `index.not_ready_reason` explains why, with values such as `reader_unavailable`, `zone_not_registered`, or `index_not_ready`.
+- `index.entries` is the number of indexed files, `index.free_bytes` the unused memory in the index zone (shared by all cache zones, in whole pages), and `index.incomplete` is `true` once an entry has been lost for lack of memory.
 - `index` is omitted when the in-memory index is unavailable. `index.backend` is currently always `"shm"`.
 - `index_store.alloc_failures` counts shared-memory allocation failures in the index store.
 
@@ -442,6 +481,7 @@ Index readiness gates tag purges, so this endpoint is what deploy or purge autom
 - `index_not_ready{zone,reason}`: gauge, present with value `1` when a configured index is not ready
 - `index_state{zone,state}`: gauge, `0=disabled`, `1=configured`, `2=ready`
 - `index_info{zone,backend}`: info gauge, index backend type
+- `index_entries{zone}`, `index_free_bytes{zone}`, `index_incomplete{zone}`: gauges, matching the JSON `index` fields
 
 ## How the index works
 
@@ -449,25 +489,23 @@ Useful when diagnosing memory growth, planning capacity, or modifying the module
 
 The index holds three things, all in one nginx shared-memory zone sized by `cache_pilot_index_zone_size`: tag-to-file associations for tag purges, key-to-files associations for exact-key fanout, and per-file cache-key metadata reused by wildcard prefix matching. Shared memory is the only backend, and the module does not expose backend selection.
 
-**Startup bootstrap.** The index is memory-only and does not survive a process restart. It is rebuilt from the cache files themselves. Bootstrap waits until nginx marks the cache zone warm (`cold=0`), then walks the cache tree once, reading each cached response header and extracting tags. Only after that does the zone count as ready for indexed tag purges. Requests never trigger a synchronous bootstrap. If the index is not ready, an indexed purge declines.
+**Startup bootstrap.** The index is memory-only and does not survive a process restart. It is rebuilt from the cache files themselves. The first worker walks the cache tree, 100 files per event loop iteration, reading each cached response's `KEY:` line and tag headers. It serves requests meanwhile, and does not wait for nginx's cache loader. A single-process setup (`master_process off`) builds the index before serving.
 
-Rebuild time is roughly linear in the number of cache files and the cost of reading their headers, so a large cache can take seconds to minutes to become ready after a restart. Gate purge automation on `cache_pilot_stats`.
+Rebuild time is roughly linear in the number of cache files and the cost of reading their headers. Until it finishes, purges that need the index read the cache files instead.
 
-**Staying fresh.** After bootstrap there is no filesystem watcher. A header filter captures the tag headers of cacheable upstream responses, and a log-phase handler commits the file's metadata into shared memory when the response completes, so newly cached responses are indexed by the worker that served them and are visible almost immediately.
+**Staying fresh.** After bootstrap there is no filesystem watcher: the first worker checks a batch of indexed files every second and drops those the cache manager has removed. A header filter captures the tag headers of cacheable upstream responses, and a log-phase handler commits the file's metadata into shared memory when the response completes, so newly cached responses are indexed by the worker that served them and are visible almost immediately.
 
-**Reads.** Tag purges look up paths in the tag index once the zone is ready. Exact-key fanout looks up siblings in the key index. Wildcard purges scan in-memory per-file key metadata before deciding whether a filesystem walk is needed.
+**Reads.** Tag purges look up paths in the tag index once the zone is ready. Exact-key fanout looks up siblings in the key index. Wildcard purges take the range of matching keys from the key index, which is kept in order, ignoring case as the filesystem walk does.
 
 **Writes.** Hard purges delete the cache file and drop the corresponding index entry in the same request path. Soft purges leave the index entry in place and mark the shared-memory cache node expired.
 
 ## Known issues
 
 - Exact-key fanout across `Vary` variants depends on the index. Without it (indexing off, not on Linux, or still bootstrapping) an exact-key purge targets the file selected by the purge request's own headers, plus any variants already indexed, and does not fall back to a full cache scan.
-- If the index zone runs out of memory, the affected cache zone is marked incomplete: tag purges are declined and wildcard purges walk the disk. nginx keeps running. Raising `cache_pilot_index_zone_size` (or restarting nginx) creates a fresh index.
-- Entries written by subrequests (slices, SSI includes) are indexed when the whole request finishes, so a tag purge during a long download can miss them.
-- nginx starts its cache loader about a minute after boot, and tag purges are declined until the index has been built after that.
-- Wildcard purges use a linear scan over in-memory key metadata even when the index is ready. That avoids the filesystem walk but is not a dedicated prefix index.
+- If the index zone runs out of memory, the affected cache zone is marked incomplete: tag and wildcard purges read the cache files. nginx keeps running. Raising `cache_pilot_index_zone_size` (or restarting nginx) creates a fresh index.
+- A response that is being fetched from the upstream while you purge it is stored afterwards, so it survives the purge. Purge again if the upstream was still serving the old content.
 - Soft purge does not enforce `proxy_cache_lock` or `proxy_cache_use_stale updating`. Without them, expiring a hot object can still trigger concurrent upstream refreshes.
-- Cache manager expirations can leave stale index entries behind temporarily. They are removed lazily when a purge path hits `ENOENT` for the file.
+- Entries for files removed by the cache manager stay in the index until the background check reaches them (100 per second). Purges skip them.
 - Cache entries larger in headers than one memory page may not be purgeable after a restart, until they have been requested again.
 - Cache-tag and cache-key indexing are Linux-only, including in packaged dynamic-module installs.
 

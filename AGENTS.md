@@ -23,13 +23,14 @@
 ## Current ngx_cache_pilot assumptions
 
 - `ngx_cache_pilot` currently has a single shared-memory index backend. Do not reintroduce backend selectors or store ops indirection unless a real second backend is being added.
-- Indexed tag purges no longer bootstrap the index on demand inside the request path. If the target cache zone is not registered for indexing or its index is not ready, the purge declines.
+- Tag purges never build the index inside the request. If the zone is not registered for indexing the purge declines; if the index is incomplete it reads the cache files.
+- Only worker 0 (or the single process) builds and sweeps the index. Work over many files runs in batches of `NGX_HTTP_CACHE_PILOT_BATCH`; a purge request is answered only when its job is done.
 - Walk cache directories only with `ngx_http_cache_pilot_walk()`. `ngx_walk_tree()` follows symlinks, and file operations inside a walk must stay relative to the directory descriptor.
 - The header filter is installed from `init_module`/`init_process`; nginx's own header filter module overwrites anything set during postconfiguration.
-- `t/safety.t` covers behaviour that needs control over the nginx process (restarts, startup failures, a master process).
+- Tests that need control over the nginx process use `t/lib/Pilot/Server.pm` (`t/safety.t`, `t/index.t`, `t/origin.t`). `t/safety.t` covers behaviour that needs control over the nginx process (restarts, startup failures, a master process).
 - Tests must not depend on elapsed time: no fixed sleeps and no waiting for the cache loader. Single-process nginx bootstraps before serving, and a `HIT` proves an entry is stored; otherwise wait for an observable event.
-- Protocol-specific purge integration is table-driven in `src/ngx_cache_pilot_module.c`. Prefer extending the shared protocol descriptor/helpers instead of copying per-protocol handler or attach logic.
-- Request-level purge metrics are intentionally centralized through shared helpers in `src/ngx_cache_pilot_module.c`. Keep new `purges_*` and key-index counters routed through those helpers instead of scattering `NGX_CACHE_PILOT_METRICS_INC()` calls.
+- Protocol-specific purge integration is table-driven in `src/ngx_cache_pilot_protocols.c`. Prefer extending the shared protocol descriptor/helpers instead of copying per-protocol handler or attach logic.
+- Request-level purge metrics are intentionally centralized through shared helpers in `src/ngx_cache_pilot_response.c`. Keep new `purges_*` and key-index counters routed through those helpers instead of scattering `NGX_CACHE_PILOT_METRICS_INC()` calls.
 
 ## Build notes
 

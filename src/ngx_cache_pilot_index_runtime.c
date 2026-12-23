@@ -17,7 +17,6 @@
  */
 
 #include "ngx_cache_pilot_index.h"
-#include "ngx_cache_pilot_walk.h"
 
 #if (NGX_LINUX)
 typedef struct {
@@ -27,6 +26,7 @@ typedef struct {
 #endif
 
 static ngx_http_output_header_filter_pt  ngx_http_next_cache_pilot_index_header_filter;
+static ngx_http_output_body_filter_pt  ngx_http_next_cache_pilot_index_body_filter;
 static ngx_flag_t  ngx_http_cache_pilot_index_filters_installed;
 
 static ngx_int_t ngx_http_cache_pilot_index_header_filter(ngx_http_request_t *r);
@@ -73,7 +73,7 @@ ngx_http_cache_pilot_index_list_tags(ngx_http_request_t *r,
                 continue;
             }
 
-            if (ngx_http_cache_index_extract_tokens(r->pool,
+            if (ngx_http_cache_index_extract_header(r->pool, &wanted[j],
                                                     header[i].value.data, header[i].value.len,
                                                     tags, r->connection->log) != NGX_OK) {
                 return NGX_ERROR;
@@ -212,7 +212,7 @@ ngx_http_cache_pilot_index_commit(ngx_http_request_t *r) {
 
     if (ngx_http_cache_index_store_upsert_file_meta(writer, &zone_name,
             &r->cache->file.name, &cache_key,
-            ngx_time(), 0, tags, r->connection->log) != NGX_OK) {
+            ngx_time(), 0, tags, 1, r->connection->log) != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                       "cache_tag index update failed for \"%V\"",
                       &r->cache->file.name);
@@ -261,6 +261,27 @@ ngx_http_cache_pilot_index_header_filter(ngx_http_request_t *r) {
 
 
 /*
+ * A subrequest passes its last buffer here once nginx has stored the response,
+ * long before the pool cleanup of a large sliced or SSI request runs.
+ */
+static ngx_int_t
+ngx_http_cache_pilot_index_body_filter(ngx_http_request_t *r, ngx_chain_t *in) {
+    ngx_chain_t  *cl;
+
+    if (r != r->main && r->cache != NULL && r->upstream != NULL) {
+        for (cl = in; cl != NULL; cl = cl->next) {
+            if (cl->buf->last_in_chain) {
+                ngx_http_cache_pilot_index_commit(r);
+                break;
+            }
+        }
+    }
+
+    return ngx_http_next_cache_pilot_index_body_filter(r, in);
+}
+
+
+/*
  * Register the log phase handler.
  * Called from the postconfiguration slot in the module context.
  */
@@ -298,6 +319,8 @@ ngx_http_cache_pilot_index_init_filters(void) {
     ngx_http_cache_pilot_index_filters_installed = 1;
     ngx_http_next_cache_pilot_index_header_filter = ngx_http_top_header_filter;
     ngx_http_top_header_filter = ngx_http_cache_pilot_index_header_filter;
+    ngx_http_next_cache_pilot_index_body_filter = ngx_http_top_body_filter;
+    ngx_http_top_body_filter = ngx_http_cache_pilot_index_body_filter;
 }
 
 
@@ -314,9 +337,6 @@ static void ngx_http_cache_index_zone_state_cache_set(ngx_http_file_cache_t *cac
         ngx_http_cache_index_zone_state_t *state);
 static ngx_int_t ngx_http_cache_index_zone_state_cache_sync(ngx_cycle_t *cycle,
         ngx_http_cache_pilot_main_conf_t *pmcf);
-static ngx_int_t ngx_http_cache_index_scan_zone(
-    ngx_http_cache_index_store_t *store, ngx_http_cache_index_zone_t *zone,
-    ngx_cycle_t *cycle);
 static ngx_int_t ngx_http_cache_index_scan_file(void *data, int dirfd,
         const char *name, ngx_str_t *path, ngx_log_t *log);
 static ngx_int_t ngx_http_cache_index_runtime_init_zones(
@@ -387,52 +407,6 @@ ngx_http_cache_index_zone_bootstrap_complete_sync(
     ngx_http_cache_index_zone_state_cache_set(cache, &state);
 
     return state.bootstrap_complete ? 1 : 0;
-}
-
-ngx_int_t
-ngx_http_cache_index_bootstrap_zone(ngx_http_cache_index_store_t *store,
-                                    ngx_http_cache_index_zone_t *zone,
-                                    ngx_cycle_t *cycle) {
-    ngx_http_cache_index_zone_state_t  state;
-
-    if (ngx_http_cache_index_scan_zone(store, zone, cycle) != NGX_OK) {
-        return NGX_ERROR;
-    }
-
-    state.bootstrap_complete = 1;
-    state.last_bootstrap_at = ngx_time();
-    state.last_updated_at = state.last_bootstrap_at;
-    if (ngx_http_cache_index_store_set_zone_state(store, &zone->zone_name, &state,
-            cycle->log) != NGX_OK) {
-        return NGX_ERROR;
-    }
-
-    return NGX_OK;
-}
-
-static ngx_int_t
-ngx_http_cache_index_scan_zone(ngx_http_cache_index_store_t *store,
-                               ngx_http_cache_index_zone_t *zone,
-                               ngx_cycle_t *cycle) {
-    ngx_http_cache_index_scan_t  scan;
-
-    if (zone == NULL || zone->cache == NULL || zone->cache->path == NULL) {
-        return NGX_DECLINED;
-    }
-
-    ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
-                  "cache_tag bootstrap zone \"%V\"", &zone->zone_name);
-
-    scan.store = store;
-    scan.zone = zone;
-
-    if (ngx_http_cache_pilot_walk(&zone->cache->path->name,
-                                  ngx_http_cache_index_scan_file, &scan,
-                                  cycle->log) != NGX_OK) {
-        return NGX_ERROR;
-    }
-
-    return NGX_OK;
 }
 
 static void
@@ -516,11 +490,8 @@ ngx_http_cache_index_scan_file(void *data, int dirfd, const char *name,
                                ngx_str_t *path, ngx_log_t *log) {
     ngx_http_cache_index_scan_t  *scan = data;
 
-    (void) dirfd;
-    (void) name;
-
     if (ngx_http_cache_index_store_process_file(scan->store,
-            &scan->zone->zone_name, path, scan->zone->headers, log)
+            &scan->zone->zone_name, dirfd, name, path, scan->zone->headers, log)
             == NGX_ERROR) {
         return NGX_ABORT;
     }
@@ -530,10 +501,8 @@ ngx_http_cache_index_scan_file(void *data, int dirfd, const char *name,
 
 
 /*
- * Timer callback: retry bootstrapping any zones that were previously deferred
- * because the cache loader was still cold.  Reschedules itself every second
- * (NGX_TIMER_LAZY_DELAY) until all zones are bootstrapped or a fatal error
- * occurs.
+ * Bootstrap runs in one process, a batch of files per timer tick.  In a
+ * single-process setup nothing is being served yet, so it runs to completion.
  */
 static void
 ngx_http_cache_index_bootstrap_timer_handler(ngx_event_t *ev) {
@@ -542,7 +511,7 @@ ngx_http_cache_index_bootstrap_timer_handler(ngx_event_t *ev) {
     ngx_int_t                         rc;
 
     cycle = ngx_http_cache_index_watch_runtime.cycle;
-    if (cycle == NULL) {
+    if (cycle == NULL || ngx_exiting) {
         return;
     }
 
@@ -550,17 +519,53 @@ ngx_http_cache_index_bootstrap_timer_handler(ngx_event_t *ev) {
 
     rc = ngx_http_cache_index_try_bootstrap_zones(cycle, pmcf);
 
-    if (rc == NGX_AGAIN) {
-        /* Loader still cold for some zones; retry in 1 second. */
-        ngx_add_timer(ev, 1000);
-        return;
-    }
+    if (rc == NGX_BUSY) {
+        ngx_add_timer(ev, 1);
 
-    if (rc == NGX_ERROR) {
+    } else if (rc == NGX_ERROR) {
         ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
                       "cache_tag deferred bootstrap failed; will not retry");
     }
-    /* NGX_OK: all zones bootstrapped; no further timer needed. */
+}
+
+
+static void
+ngx_http_cache_index_sweep_timer_handler(ngx_event_t *ev) {
+    ngx_cycle_t                      *cycle;
+    ngx_http_cache_pilot_main_conf_t *pmcf;
+    ngx_http_cache_index_store_t     *writer;
+    ngx_http_cache_index_zone_t      *zone;
+    ngx_uint_t                        i;
+
+    cycle = ngx_http_cache_index_watch_runtime.cycle;
+    writer = ngx_http_cache_index_store_writer();
+    if (cycle == NULL || writer == NULL || ngx_exiting) {
+        return;
+    }
+
+    pmcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_cache_pilot_module);
+    zone = pmcf->zones->elts;
+
+    for (i = 0; i < pmcf->zones->nelts; i++) {
+        ngx_http_cache_index_store_sweep(writer, &zone[i].zone_name,
+                                         NGX_HTTP_CACHE_PILOT_BATCH);
+    }
+
+    ngx_add_timer(ev, 1000);
+}
+
+
+static void
+ngx_http_cache_index_start_timer(ngx_event_t *ev, ngx_event_handler_pt handler,
+                                 ngx_log_t *log, ngx_msec_t delay) {
+    ev->handler = handler;
+    ev->log = log;
+    /* Do not hold up a graceful shutdown. */
+    ev->cancelable = 1;
+    /* Timer debug logging reads the descriptor of a connection. */
+    ngx_http_cache_index_dummy_connection.fd = (ngx_socket_t) -1;
+    ev->data = &ngx_http_cache_index_dummy_connection;
+    ngx_add_timer(ev, delay);
 }
 
 
@@ -590,26 +595,39 @@ ngx_http_cache_index_init_runtime(ngx_cycle_t *cycle,
         return NGX_ERROR;
     }
 
-    /*
-     * Attempt bootstrap now.  If the cache loader is still cold, some zones
-     * will be deferred (NGX_AGAIN).  In that case schedule a timer to retry
-     * every second until the loader finishes warming up.
-     */
-    rc = ngx_http_cache_index_try_bootstrap_zones(cycle, pmcf);
-    if (rc == NGX_ERROR) {
-        return NGX_ERROR;
+    /* One process builds and maintains the index; the others only use it. */
+    if (ngx_process != NGX_PROCESS_SINGLE
+            && (ngx_process != NGX_PROCESS_WORKER || ngx_worker != 0)) {
+        return NGX_OK;
     }
 
-    if (rc == NGX_AGAIN) {
-        ngx_http_cache_index_watch_runtime.bootstrap_ev.handler =
-            ngx_http_cache_index_bootstrap_timer_handler;
-        ngx_http_cache_index_watch_runtime.bootstrap_ev.log = cycle->log;
-        /* Timer debug logging reads the descriptor of a connection. */
-        ngx_http_cache_index_dummy_connection.fd = (ngx_socket_t) -1;
-        ngx_http_cache_index_watch_runtime.bootstrap_ev.data =
-            &ngx_http_cache_index_dummy_connection;
-        ngx_add_timer(&ngx_http_cache_index_watch_runtime.bootstrap_ev, 1000);
+    if (pmcf == NULL || pmcf->zones == NULL || pmcf->zones->nelts == 0) {
+        return NGX_OK;
     }
+
+    /*
+     * A master process leaves bootstrap to a timer, so that the worker serves
+     * requests meanwhile.  It reads the files itself, so it does not wait for
+     * the cache loader.
+     */
+    if (ngx_process == NGX_PROCESS_SINGLE) {
+        do {
+            rc = ngx_http_cache_index_try_bootstrap_zones(cycle, pmcf);
+        } while (rc == NGX_BUSY);
+
+        if (rc == NGX_ERROR) {
+            return NGX_ERROR;
+        }
+
+    } else {
+        ngx_http_cache_index_start_timer(
+            &ngx_http_cache_index_watch_runtime.bootstrap_ev,
+            ngx_http_cache_index_bootstrap_timer_handler, cycle->log, 1);
+    }
+
+    ngx_http_cache_index_start_timer(
+        &ngx_http_cache_index_watch_runtime.sweep_ev,
+        ngx_http_cache_index_sweep_timer_handler, cycle->log, 1000);
 
     ngx_http_cache_index_watch_runtime.initialized = 1;
 
@@ -630,6 +648,15 @@ void
 ngx_http_cache_index_shutdown_runtime(void) {
     if (ngx_http_cache_index_watch_runtime.bootstrap_ev.timer_set) {
         ngx_del_timer(&ngx_http_cache_index_watch_runtime.bootstrap_ev);
+    }
+
+    if (ngx_http_cache_index_watch_runtime.sweep_ev.timer_set) {
+        ngx_del_timer(&ngx_http_cache_index_watch_runtime.sweep_ev);
+    }
+
+    if (ngx_http_cache_index_watch_runtime.walker != NULL) {
+        ngx_http_cache_pilot_walk_close(
+            ngx_http_cache_index_watch_runtime.walker);
     }
 
     ngx_http_cache_index_store_runtime_shutdown();
@@ -747,95 +774,102 @@ ngx_http_cache_index_zone_state_cache_sync(ngx_cycle_t *cycle,
 }
 
 /*
- * Try to bootstrap all configured index zones that have not yet been
- * bootstrapped.  Returns:
+ * Bootstrap one batch of the current zone.  Returns:
  *   NGX_OK     – all zones are bootstrapped (or none need it)
- *   NGX_AGAIN  – one or more zones were skipped because the cache loader is
- *                still cold; caller should retry later (e.g. via timer)
- *   NGX_ERROR  – a fatal I/O or store error occurred
+ *   NGX_BUSY   – there is more to do now
+ *   NGX_ERROR  – a fatal store error occurred
  */
 static ngx_int_t
 ngx_http_cache_index_try_bootstrap_zones(ngx_cycle_t *cycle,
         ngx_http_cache_pilot_main_conf_t *pmcf) {
-    ngx_http_cache_index_zone_t        *zone;
-    ngx_http_cache_index_store_t       *writer;
-    ngx_http_cache_index_zone_state_t   state;
-    ngx_uint_t                          i;
-    ngx_int_t                           deferred;
-
-    if (pmcf == NULL || pmcf->zones == NULL || pmcf->zones->nelts == 0) {
-        return NGX_OK;
-    }
+    ngx_http_cache_index_watch_runtime_t  *rt;
+    ngx_http_cache_index_zone_t           *zone;
+    ngx_http_cache_index_store_t          *writer;
+    ngx_http_cache_index_zone_state_t      state;
+    ngx_http_cache_index_scan_t            scan;
+    ngx_int_t                              rc;
 
     writer = ngx_http_cache_index_store_writer();
-    if (writer == NULL) {
+    if (writer == NULL || pmcf == NULL || pmcf->zones == NULL) {
         return NGX_OK;
     }
 
-    zone = pmcf->zones->elts;
-    deferred = 0;
+    rt = &ngx_http_cache_index_watch_runtime;
 
-    for (i = 0; i < pmcf->zones->nelts; i++) {
-        if (zone[i].cache == NULL || zone[i].cache->path == NULL) {
+    for (/* void */ ; rt->bootstrap_zone < pmcf->zones->nelts;
+                    rt->bootstrap_zone++) {
+        zone = (ngx_http_cache_index_zone_t *) pmcf->zones->elts
+               + rt->bootstrap_zone;
+
+        if (zone->cache == NULL || zone->cache->path == NULL) {
             continue;
         }
 
-        if (zone[i].cache->sh != NULL && zone[i].cache->sh->cold
-                && ngx_process != NGX_PROCESS_SINGLE) {
-            ngx_log_debug1(NGX_LOG_DEBUG_HTTP, cycle->log, 0,
-                           "cache_tag bootstrap deferred while loader is cold for zone \"%V\"",
-                           &zone[i].zone_name);
-            deferred = 1;
-            continue;
-        }
-
-        state.bootstrap_complete = 0;
-        state.last_bootstrap_at = 0;
-        state.last_updated_at = 0;
-
-        if (ngx_http_cache_index_store_get_zone_state(writer, &zone[i].zone_name,
+        if (ngx_http_cache_index_store_get_zone_state(writer, &zone->zone_name,
                 &state, cycle->log) != NGX_OK) {
             return NGX_ERROR;
         }
 
         /* A zone that lost entries stays unready until it is recreated. */
-        if (state.incomplete) {
+        if (state.incomplete || state.bootstrap_complete) {
+            ngx_http_cache_index_zone_state_cache_set(zone->cache, &state);
             continue;
         }
 
-        if (state.bootstrap_complete) {
-            ngx_http_cache_index_zone_state_cache_set(zone[i].cache, &state);
-            continue;
+        if (rt->walker == NULL) {
+            ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
+                          "cache_tag bootstrap zone \"%V\"", &zone->zone_name);
+
+            rt->walker = ngx_http_cache_pilot_walk_open(&zone->cache->path->name,
+                         cycle->log);
+            if (rt->walker == NULL) {
+                continue;
+            }
         }
+
+        scan.store = writer;
+        scan.zone = zone;
+
+        rc = ngx_http_cache_pilot_walk_step(rt->walker,
+                                            NGX_HTTP_CACHE_PILOT_BATCH,
+                                            ngx_http_cache_index_scan_file,
+                                            &scan, cycle->log);
+        if (rc == NGX_AGAIN) {
+            return NGX_BUSY;
+        }
+
+        ngx_http_cache_pilot_walk_close(rt->walker);
+        rt->walker = NULL;
 
         /*
          * A zone that cannot be indexed, usually because the index zone is
-         * too small, stays unready: tag purges are declined and wildcard
-         * purges walk the cache.  It must not stop the process.
+         * too small, stays unready: purges walk the cache instead.  It must
+         * not stop the process.
          */
-        if (ngx_http_cache_index_bootstrap_zone(writer, &zone[i], cycle) != NGX_OK) {
+        if (rc != NGX_OK) {
             ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
                           "cache_tag bootstrap failed for zone \"%V\", "
                           "consider a larger cache_pilot_index_zone_size",
-                          &zone[i].zone_name);
+                          &zone->zone_name);
             continue;
         }
 
-        state.bootstrap_complete = 0;
-        state.last_bootstrap_at = 0;
-        state.last_updated_at = 0;
-        if (ngx_http_cache_index_store_get_zone_state(writer, &zone[i].zone_name,
+        state.bootstrap_complete = 1;
+        state.last_bootstrap_at = ngx_time();
+        state.last_updated_at = state.last_bootstrap_at;
+        if (ngx_http_cache_index_store_set_zone_state(writer, &zone->zone_name,
                 &state, cycle->log) != NGX_OK) {
-            return NGX_ERROR;
+            continue;
         }
-        ngx_http_cache_index_zone_state_cache_set(zone[i].cache, &state);
+
+        ngx_http_cache_index_zone_state_cache_set(zone->cache, &state);
 
         ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
-                      "cache_tag bootstrap finished for zone \"%V\" after loader warmup",
-                      &zone[i].zone_name);
+                      "cache_tag bootstrap finished for zone \"%V\"",
+                      &zone->zone_name);
     }
 
-    return deferred ? NGX_AGAIN : NGX_OK;
+    return NGX_OK;
 }
 
 #endif
