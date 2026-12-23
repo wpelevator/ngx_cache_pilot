@@ -101,8 +101,6 @@ typedef struct {
     ngx_uint_t                    purged_tag_soft;
     ngx_uint_t                    purged_all_hard;
     ngx_uint_t                    purged_all_soft;
-    ngx_array_t                  *index_tags;
-    ngx_str_t                     index_zone_name;
 } ngx_http_cache_pilot_request_ctx_t;
 
 /*
@@ -147,6 +145,7 @@ typedef struct {
     ngx_flag_t                    bootstrap_complete;
     time_t                        last_bootstrap_at;
     time_t                        last_updated_at;
+    ngx_flag_t  incomplete;
 } ngx_http_cache_index_zone_state_t;
 
 typedef struct {
@@ -180,6 +179,7 @@ typedef struct {
 extern ngx_module_t ngx_http_cache_pilot_module;
 
 ngx_int_t ngx_http_cache_pilot_index_postconfiguration(ngx_conf_t *cf);
+void ngx_http_cache_pilot_index_init_filters(void);
 
 char *ngx_http_cache_index_headers_conf(ngx_conf_t *cf, ngx_command_t *cmd,
                                         void *conf);

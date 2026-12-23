@@ -33,6 +33,7 @@
 #include <ngx_http.h>
 #include "ngx_cache_pilot_index.h"
 #include "ngx_cache_pilot_metrics.h"
+#include "ngx_cache_pilot_walk.h"
 
 
 #ifndef nginx_version
@@ -131,23 +132,21 @@ char        *ngx_http_cache_pilot_mode_header_conf(ngx_conf_t *cf,
 char        *ngx_http_cache_pilot_stats_conf(ngx_conf_t *cf,
         ngx_command_t *cmd, void *conf);
 static ngx_int_t
-ngx_http_cache_pilot_file_cache_noop(ngx_tree_ctx_t *ctx, ngx_str_t *path);
+ngx_http_cache_pilot_by_file(ngx_http_file_cache_t *cache, int dirfd,
+                             const char *name, ngx_str_t *path,
+                             ngx_flag_t soft, ngx_log_t *log);
 static ngx_int_t
-ngx_http_cache_pilot_file_cache_delete_file(ngx_tree_ctx_t *ctx, ngx_str_t *path);
+ngx_http_cache_pilot_file_cache_purge(void *data, int dirfd, const char *name,
+                                      ngx_str_t *path, ngx_log_t *log);
 static ngx_int_t
-ngx_http_cache_pilot_file_cache_delete_partial_file(ngx_tree_ctx_t *ctx,
-        ngx_str_t *path);
+ngx_http_cache_pilot_file_cache_purge_partial(void *data, int dirfd,
+        const char *name, ngx_str_t *path, ngx_log_t *log);
 static ngx_int_t
-ngx_http_cache_pilot_file_cache_soft_file(ngx_tree_ctx_t *ctx, ngx_str_t *path);
+ngx_http_cache_pilot_soft_path(ngx_http_file_cache_t *cache, int dirfd,
+                               const char *name, ngx_str_t *path, ngx_log_t *log);
 static ngx_int_t
-ngx_http_cache_pilot_file_cache_soft_partial_file(ngx_tree_ctx_t *ctx,
-        ngx_str_t *path);
-static ngx_int_t
-ngx_http_cache_pilot_soft_path(ngx_http_file_cache_t *cache, ngx_str_t *path,
-                               ngx_log_t *log);
-static ngx_int_t
-ngx_http_cache_pilot_delete_cache_file(ngx_http_file_cache_t *cache,
-                                       ngx_str_t *path, ngx_log_t *log);
+ngx_http_cache_pilot_delete_cache_file(ngx_http_file_cache_t *cache, int dirfd,
+                                       const char *name, ngx_str_t *path, ngx_log_t *log);
 static ngx_int_t
 ngx_http_cache_pilot_delete_opened_file(ngx_http_file_cache_t *cache,
                                         ngx_http_cache_t *c, ngx_log_t *log);
@@ -164,6 +163,7 @@ static ngx_int_t
 ngx_http_cache_pilot_filename_key(ngx_str_t *path, u_char *key);
 static ngx_int_t
 ngx_http_cache_pilot_partial_match(ngx_http_cache_pilot_partial_ctx_t *data,
+                                   int dirfd, const char *name,
                                    ngx_str_t *path, ngx_log_t *log);
 static ngx_int_t
 ngx_http_cache_pilot_key_index_ready(ngx_http_request_t *r,
@@ -174,6 +174,9 @@ ngx_http_cache_pilot_key_index_ready(ngx_http_request_t *r,
 static ngx_int_t
 ngx_http_cache_pilot_cache_key_text(ngx_pool_t *pool, ngx_http_cache_t *c,
                                     ngx_str_t *key_text);
+static ngx_flag_t
+ngx_http_cache_pilot_index_complete(
+    ngx_http_cache_pilot_index_purge_ctx_t *ctx);
 static ngx_int_t
 ngx_http_cache_pilot_by_indexed_path(ngx_http_cache_pilot_index_purge_ctx_t *ctx,
                                      ngx_str_t *path, ngx_flag_t soft);
@@ -1381,7 +1384,7 @@ ngx_http_cache_pilot_protocol_attach(ngx_conf_t *cf,
         conf->handler = (has_cache && has_cache_key)
                         ? ngx_http_cache_pilot_protocol_handler : NULL;
 
-        if (conf->cache_index && conf->handler != NULL
+        if (conf->cache_index == 1 && conf->handler != NULL
                 && ngx_http_cache_index_register_cache(
                     cf, protocol->cache(protocol_loc_conf),
                     conf->cache_tag_headers) != NGX_OK) {
@@ -1401,7 +1404,7 @@ ngx_http_cache_pilot_protocol_attach(ngx_conf_t *cf,
 
     conf->handler = ngx_http_cache_pilot_protocol_handler;
 
-    if (conf->cache_index && ngx_http_cache_index_register_cache(
+    if (conf->cache_index == 1 && ngx_http_cache_index_register_cache(
                 cf, protocol->cache(protocol_loc_conf),
                 conf->cache_tag_headers) != NGX_OK) {
         return NGX_CONF_ERROR;
@@ -1610,17 +1613,13 @@ ngx_http_cache_pilot_stats_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf) 
     return NGX_CONF_OK;
 }
 
-static ngx_int_t
-ngx_http_cache_pilot_file_cache_noop(ngx_tree_ctx_t *ctx, ngx_str_t *path) {
-    return NGX_OK;
-}
-
 struct ngx_http_cache_pilot_partial_ctx_s {
     ngx_http_file_cache_t *cache;
     u_char *key_partial;
     u_char *key_in_file;
     ngx_uint_t key_len;
     ngx_uint_t purged;
+    ngx_flag_t soft;
 };
 
 struct ngx_http_cache_pilot_index_purge_ctx_s {
@@ -1631,89 +1630,39 @@ struct ngx_http_cache_pilot_index_purge_ctx_s {
 };
 
 static ngx_int_t
-ngx_http_cache_pilot_file_cache_delete_file(ngx_tree_ctx_t *ctx,
-        ngx_str_t *path) {
-    ngx_http_cache_pilot_partial_ctx_t *data;
+ngx_http_cache_pilot_file_cache_purge(void *data, int dirfd, const char *name,
+                                      ngx_str_t *path, ngx_log_t *log) {
+    ngx_http_cache_pilot_partial_ctx_t *ctx = data;
     ngx_int_t                           rc;
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, ctx->log, 0,
-                   "http file cache delete: \"%s\"", path->data);
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, log, 0,
+                   "http file cache purge: \"%s\"", path->data);
 
-    data = ctx->data;
-
-    rc = ngx_http_cache_pilot_by_path(data->cache, path, 0, ctx->log);
+    rc = ngx_http_cache_pilot_by_file(ctx->cache, dirfd, name, path,
+                                      ctx->soft, log);
     if (rc == NGX_OK) {
-        data->purged++;
+        ctx->purged++;
     }
 
-    return rc == NGX_DECLINED ? NGX_OK : rc;
+    return rc;
 }
-
 
 #if (NGX_CACHE_PILOT_THREADS)
 typedef struct {
     ngx_http_request_t                 *request;
     ngx_http_cache_pilot_partial_ctx_t  partial;
-    ngx_flag_t                          soft;
     ngx_int_t                           rc;
 } ngx_http_cache_pilot_partial_task_ctx_t;
 #endif
 
 static ngx_int_t
-ngx_http_cache_pilot_file_cache_delete_partial_file(ngx_tree_ctx_t *ctx,
-        ngx_str_t *path) {
-    ngx_http_cache_pilot_partial_ctx_t *data;
-    ngx_int_t                           rc;
-
-    data = ctx->data;
-
-    if (!ngx_http_cache_pilot_partial_match(ctx->data, path, ctx->log)) {
+ngx_http_cache_pilot_file_cache_purge_partial(void *data, int dirfd,
+        const char *name, ngx_str_t *path, ngx_log_t *log) {
+    if (!ngx_http_cache_pilot_partial_match(data, dirfd, name, path, log)) {
         return NGX_OK;
     }
 
-    rc = ngx_http_cache_pilot_by_path(data->cache, path, 0, ctx->log);
-    if (rc == NGX_OK) {
-        data->purged++;
-    }
-
-    return NGX_OK;
-}
-
-static ngx_int_t
-ngx_http_cache_pilot_file_cache_soft_file(ngx_tree_ctx_t *ctx,
-        ngx_str_t *path) {
-    ngx_http_cache_pilot_partial_ctx_t *data;
-    ngx_int_t                           rc;
-
-    data = ctx->data;
-
-    rc = ngx_http_cache_pilot_soft_path(data->cache, path, ctx->log);
-    if (rc == NGX_OK) {
-        data->purged++;
-    }
-
-    return rc;
-}
-
-static ngx_int_t
-ngx_http_cache_pilot_file_cache_soft_partial_file(ngx_tree_ctx_t *ctx,
-        ngx_str_t *path) {
-    ngx_http_cache_pilot_partial_ctx_t *data;
-    ngx_int_t                           rc;
-
-    data = ctx->data;
-
-    if (!ngx_http_cache_pilot_partial_match(data, path, ctx->log)) {
-        return NGX_OK;
-    }
-
-    rc = ngx_http_cache_pilot_soft_path(data->cache, path, ctx->log);
-    if (rc == NGX_OK) {
-        data->purged++;
-        return NGX_OK;
-    }
-
-    return rc;
+    return ngx_http_cache_pilot_file_cache_purge(data, dirfd, name, path, log);
 }
 
 #if (NGX_CACHE_PILOT_THREADS)
@@ -1745,25 +1694,11 @@ ngx_http_cache_pilot_thread_pool(ngx_http_request_t *r) {
 
 static void
 ngx_http_cache_pilot_partial_thread(void *data, ngx_log_t *log) {
-    ngx_tree_ctx_t                          tree;
-    ngx_http_cache_pilot_partial_task_ctx_t *ctx;
+    ngx_http_cache_pilot_partial_task_ctx_t *ctx = data;
 
-    ctx = data;
-
-    ngx_memzero(&tree, sizeof(ngx_tree_ctx_t));
-    tree.init_handler = NULL;
-    tree.file_handler = ctx->soft
-                        ? ngx_http_cache_pilot_file_cache_soft_partial_file
-                        : ngx_http_cache_pilot_file_cache_delete_partial_file;
-    tree.pre_tree_handler = ngx_http_cache_pilot_file_cache_noop;
-    tree.post_tree_handler = ngx_http_cache_pilot_file_cache_noop;
-    tree.spec_handler = ngx_http_cache_pilot_file_cache_noop;
-    tree.data = &ctx->partial;
-    tree.alloc = 0;
-    tree.log = log;
-
-    ctx->rc = ngx_walk_tree(&tree, &ctx->partial.cache->path->name) == NGX_OK
-              ? NGX_OK : NGX_ERROR;
+    ctx->rc = ngx_http_cache_pilot_walk(&ctx->partial.cache->path->name,
+                                        ngx_http_cache_pilot_file_cache_purge_partial,
+                                        &ctx->partial, log);
 }
 
 static void
@@ -1800,11 +1735,11 @@ ngx_http_cache_pilot_partial_completion(ngx_event_t *ev) {
     if (ctx->rc == NGX_OK) {
         ngx_http_cache_pilot_record_purge(r,
                                           NGX_HTTP_CACHE_PILOT_PURGE_STATS_WILDCARD,
-                                          ctx->soft,
+                                          ctx->partial.soft,
                                           ctx->partial.purged);
 
         ngx_http_cache_pilot_record_purge_request(
-            r, NGX_HTTP_CACHE_PILOT_PURGE_STATS_WILDCARD, ctx->soft);
+            r, NGX_HTTP_CACHE_PILOT_PURGE_STATS_WILDCARD, ctx->partial.soft);
         r->write_event_handler = ngx_http_request_empty_handler;
         ngx_http_finalize_request(r, ngx_http_cache_pilot_send_response(r));
         ngx_http_run_posted_requests(c);
@@ -1819,6 +1754,7 @@ ngx_http_cache_pilot_partial_completion(ngx_event_t *ev) {
 
 static ngx_int_t
 ngx_http_cache_pilot_partial_match(ngx_http_cache_pilot_partial_ctx_t *data,
+                                   int dirfd, const char *name,
                                    ngx_str_t *path, ngx_log_t *log) {
     ngx_file_t    file;
     ssize_t       n;
@@ -1832,8 +1768,7 @@ ngx_http_cache_pilot_partial_match(ngx_http_cache_pilot_partial_ctx_t *data,
 
     ngx_memzero(&file, sizeof(ngx_file_t));
     file.offset = file.sys_offset = 0;
-    file.fd = ngx_open_file(path->data, NGX_FILE_RDONLY, NGX_FILE_OPEN,
-                            NGX_FILE_DEFAULT_ACCESS);
+    file.fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (file.fd == NGX_INVALID_FILE) {
         return 0;
     }
@@ -1932,7 +1867,8 @@ ngx_http_cache_pilot_lookup(ngx_http_file_cache_t *cache, u_char *key) {
 }
 
 static ngx_int_t
-ngx_http_cache_pilot_soft_header(ngx_str_t *path, ngx_log_t *log) {
+ngx_http_cache_pilot_soft_header(int dirfd, const char *name, ngx_str_t *path,
+                                 ngx_log_t *log) {
     ngx_file_t                     file;
     ngx_http_file_cache_header_t   h;
     ssize_t                        n;
@@ -1940,7 +1876,7 @@ ngx_http_cache_pilot_soft_header(ngx_str_t *path, ngx_log_t *log) {
     ngx_memzero(&file, sizeof(ngx_file_t));
     file.name = *path;
     file.log = log;
-    file.fd = ngx_open_file(path->data, NGX_FILE_RDWR, NGX_FILE_OPEN, 0);
+    file.fd = openat(dirfd, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK);
 
     if (file.fd == NGX_INVALID_FILE) {
         if (ngx_errno == NGX_ENOENT) {
@@ -2001,7 +1937,8 @@ ngx_http_cache_pilot_soft_header(ngx_str_t *path, ngx_log_t *log) {
 }
 
 static ngx_int_t
-ngx_http_cache_pilot_soft_path(ngx_http_file_cache_t *cache, ngx_str_t *path,
+ngx_http_cache_pilot_soft_path(ngx_http_file_cache_t *cache, int dirfd,
+                               const char *name, ngx_str_t *path,
                                ngx_log_t *log) {
     ngx_int_t                      rc;
     ngx_http_file_cache_node_t  *node;
@@ -2012,7 +1949,7 @@ ngx_http_cache_pilot_soft_path(ngx_http_file_cache_t *cache, ngx_str_t *path,
      * disk write succeeds so that SHM and disk metadata stay consistent even
      * when the write fails (e.g. permission error, I/O error).
      */
-    rc = ngx_http_cache_pilot_soft_header(path, log);
+    rc = ngx_http_cache_pilot_soft_header(dirfd, name, path, log);
     if (rc != NGX_OK) {
         return rc;
     }
@@ -2615,13 +2552,14 @@ ngx_http_cache_pilot_mark_node_deleted(ngx_http_file_cache_t *cache,
 }
 
 static ngx_int_t
-ngx_http_cache_pilot_delete_cache_file(ngx_http_file_cache_t *cache,
-                                       ngx_str_t *path, ngx_log_t *log) {
+ngx_http_cache_pilot_delete_cache_file(ngx_http_file_cache_t *cache, int dirfd,
+                                       const char *name, ngx_str_t *path,
+                                       ngx_log_t *log) {
     ngx_http_file_cache_node_t  *node;
-    ngx_file_info_t              fi;
+    struct stat                  sb;
     u_char                       key[NGX_HTTP_CACHE_KEY_LEN];
 
-    if (ngx_file_info(path->data, &fi) == NGX_FILE_ERROR) {
+    if (fstatat(dirfd, name, &sb, AT_SYMLINK_NOFOLLOW) == -1) {
         return ngx_errno == NGX_ENOENT ? NGX_DECLINED : NGX_ERROR;
     }
 
@@ -2636,7 +2574,7 @@ ngx_http_cache_pilot_delete_cache_file(ngx_http_file_cache_t *cache,
         ngx_shmtx_unlock(&cache->shpool->mutex);
     }
 
-    if (ngx_delete_file(path->data) == NGX_FILE_ERROR) {
+    if (unlinkat(dirfd, name, 0) == -1) {
         if (ngx_errno == NGX_ENOENT) {
             return NGX_DECLINED;
         }
@@ -2671,14 +2609,23 @@ ngx_http_cache_pilot_delete_opened_file(ngx_http_file_cache_t *cache,
     return NGX_OK;
 }
 
+static ngx_int_t
+ngx_http_cache_pilot_by_file(ngx_http_file_cache_t *cache, int dirfd,
+                             const char *name, ngx_str_t *path,
+                             ngx_flag_t soft, ngx_log_t *log) {
+    if (soft) {
+        return ngx_http_cache_pilot_soft_path(cache, dirfd, name, path, log);
+    }
+
+    return ngx_http_cache_pilot_delete_cache_file(cache, dirfd, name, path, log);
+}
+
 ngx_int_t
 ngx_http_cache_pilot_by_path(ngx_http_file_cache_t *cache, ngx_str_t *path,
                              ngx_flag_t soft, ngx_log_t *log) {
-    if (soft) {
-        return ngx_http_cache_pilot_soft_path(cache, path, log);
-    }
-
-    return ngx_http_cache_pilot_delete_cache_file(cache, path, log);
+    return ngx_http_cache_pilot_by_file(cache, AT_FDCWD,
+                                        (const char *) path->data, path, soft,
+                                        log);
 }
 
 static void
@@ -2713,6 +2660,21 @@ ngx_http_cache_pilot_by_indexed_path(ngx_http_cache_pilot_index_purge_ctx_t *ctx
     }
 
     return rc;
+}
+
+static ngx_flag_t
+ngx_http_cache_pilot_index_complete(
+    ngx_http_cache_pilot_index_purge_ctx_t *ctx) {
+#if (NGX_LINUX)
+    ngx_http_cache_index_zone_state_t  state;
+
+    return ngx_http_cache_index_store_get_zone_state(ctx->reader,
+            &ctx->zone->zone_name, &state, ctx->log) == NGX_OK
+           && state.bootstrap_complete;
+#else
+    (void) ctx;
+    return 0;
+#endif
 }
 
 static ngx_int_t
@@ -2905,7 +2867,10 @@ ngx_http_cache_pilot_init(ngx_http_request_t *r, ngx_http_file_cache_t *cache,
 
 static ngx_int_t
 ngx_http_cache_pilot_init_module(ngx_cycle_t *cycle) {
-    (void) cycle;
+    if (ngx_get_conf(cycle->conf_ctx, ngx_http_module) != NULL) {
+        ngx_http_cache_pilot_index_init_filters();
+    }
+
     return NGX_OK;
 }
 
@@ -2918,6 +2883,9 @@ ngx_http_cache_pilot_init_process(ngx_cycle_t *cycle) {
     if (pmcf == NULL) {
         return NGX_OK;
     }
+
+    /* Covers workers started after a reload that failed. */
+    ngx_http_cache_pilot_index_init_filters();
 
     /* Resolve the metrics pointer from the shm zone (set after shm init). */
     if (pmcf->metrics_zone != NULL) {
@@ -3060,12 +3028,117 @@ ngx_http_cache_pilot_clear_error(ngx_http_request_t *r) {
     return rc;
 }
 
+/*
+ * Purge the other files indexed under the request's cache key, such as Vary
+ * variants.  An incomplete index is still used: this only ever adds purges.
+ */
+static ngx_int_t
+ngx_http_cache_pilot_purge_variants(ngx_http_request_t *r, ngx_flag_t soft,
+                                    ngx_uint_t *purged) {
+    ngx_http_cache_t                        *c;
+    ngx_http_cache_pilot_main_conf_t        *pmcf;
+    ngx_http_cache_pilot_index_purge_ctx_t   index_ctx;
+    ngx_array_t                             *paths;
+    ngx_str_t                               *path;
+    ngx_str_t                                key_text;
+    ngx_uint_t                               i;
+    ngx_int_t                                rc;
+
+    c = r->cache;
+    *purged = 0;
+    index_ctx.cache = c->file_cache;
+    index_ctx.zone = NULL;
+    index_ctx.reader = NULL;
+    index_ctx.log = r->connection->log;
+
+    if (ngx_http_cache_pilot_key_index_ready(r, c->file_cache, &pmcf,
+            &index_ctx.zone, &index_ctx.reader) != NGX_OK
+            || ngx_http_cache_pilot_cache_key_text(r->pool, c, &key_text)
+            != NGX_OK) {
+        return NGX_OK;
+    }
+
+    paths = NULL;
+    if (ngx_http_cache_index_store_collect_paths_by_exact_key(index_ctx.reader,
+            r->pool, &index_ctx.zone->zone_name, &key_text, &paths,
+            r->connection->log) != NGX_OK || paths == NULL) {
+        return NGX_OK;
+    }
+
+    path = paths->elts;
+    for (i = 0; i < paths->nelts; i++) {
+        /* The file the request resolved to is handled by the caller. */
+        if (path[i].len == c->file.name.len
+                && ngx_strncmp(path[i].data, c->file.name.data, path[i].len)
+                == 0) {
+            continue;
+        }
+
+        rc = ngx_http_cache_pilot_by_indexed_path(&index_ctx, &path[i], soft);
+        if (rc == NGX_OK) {
+            (*purged)++;
+
+        } else if (rc != NGX_DECLINED) {
+            return NGX_ERROR;
+        }
+    }
+
+    return NGX_OK;
+}
+
+static void
+ngx_http_cache_pilot_record_exact(ngx_http_request_t *r, ngx_flag_t soft,
+                                  ngx_uint_t variants, ngx_uint_t purged) {
+    ngx_http_cache_pilot_record_purge_request(
+        r, NGX_HTTP_CACHE_PILOT_PURGE_STATS_EXACT, soft);
+
+    if (variants > 0) {
+        ngx_http_cache_pilot_set_response_path(r,
+                                               NGX_HTTP_CACHE_PILOT_PURGE_PATH_EXACT_KEY_FANOUT);
+        ngx_http_cache_pilot_record_key_index_exact_fanout(r);
+    }
+
+    ngx_http_cache_pilot_record_purge(r,
+                                      NGX_HTTP_CACHE_PILOT_PURGE_STATS_EXACT,
+                                      soft, purged);
+}
+
+/*
+ * The file the purging request resolves to is not cached.  Variants selected
+ * by other request headers can still be.
+ */
+static ngx_int_t
+ngx_http_cache_pilot_exact_missing(ngx_http_request_t *r, ngx_flag_t soft,
+                                   ngx_flag_t error_cleared) {
+    ngx_uint_t  variants;
+
+    if (ngx_http_cache_pilot_purge_variants(r, soft, &variants) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (variants > 0) {
+        ngx_http_cache_pilot_record_exact(r, soft, variants, variants);
+        return NGX_OK;
+    }
+
+    if (error_cleared) {
+        ngx_http_cache_pilot_record_purge_request(
+            r, NGX_HTTP_CACHE_PILOT_PURGE_STATS_EXACT, soft);
+        return NGX_OK;
+    }
+
+    ngx_http_cache_pilot_set_decline_reason(
+        r, NGX_HTTP_CACHE_PILOT_DECLINE_NOT_FOUND);
+    return NGX_DECLINED;
+}
+
 ngx_int_t
 ngx_http_cache_pilot_exact_purge(ngx_http_request_t *r) {
     ngx_http_file_cache_t              *cache;
     ngx_http_cache_t                   *c;
     ngx_http_cache_pilot_request_ctx_t *ctx;
     ngx_int_t                           orc;
+    ngx_uint_t                          variants;
 
     ctx = ngx_http_cache_pilot_get_request_ctx(r);
     if (ctx == NULL) {
@@ -3091,14 +3164,7 @@ ngx_http_cache_pilot_exact_purge(ngx_http_request_t *r) {
 #  endif
         break;
     case NGX_DECLINED:
-        if (ctx->error_cleared) {
-            ngx_http_cache_pilot_record_purge_request(
-                r, NGX_HTTP_CACHE_PILOT_PURGE_STATS_EXACT, 0);
-            return NGX_OK;
-        }
-        ngx_http_cache_pilot_set_decline_reason(
-            r, NGX_HTTP_CACHE_PILOT_DECLINE_NOT_FOUND);
-        return NGX_DECLINED;
+        return ngx_http_cache_pilot_exact_missing(r, 0, ctx->error_cleared);
 #  if (NGX_HAVE_FILE_AIO)
     case NGX_AGAIN:
         return NGX_AGAIN;
@@ -3113,81 +3179,31 @@ ngx_http_cache_pilot_exact_purge(ngx_http_request_t *r) {
     if (ngx_http_cache_pilot_delete_opened_file(cache, c, r->connection->log)
             == NGX_DECLINED) {
         ngx_http_cache_pilot_release_updating(c);
-        if (ctx->error_cleared) {
-            ngx_http_cache_pilot_record_purge_request(
-                r, NGX_HTTP_CACHE_PILOT_PURGE_STATS_EXACT, 0);
-            return NGX_OK;
-        }
-        ngx_http_cache_pilot_set_decline_reason(
-            r, NGX_HTTP_CACHE_PILOT_DECLINE_NOT_FOUND);
-        return NGX_DECLINED;
+        return ngx_http_cache_pilot_exact_missing(r, 0, ctx->error_cleared);
     }
 
     /* file deleted from cache */
     {
-        ngx_http_cache_pilot_main_conf_t *pmcf_m;
-        ngx_http_cache_pilot_index_purge_ctx_t index_ctx;
-        ngx_int_t                         fanout_used;
-        ngx_uint_t                        purged_count;
+        ngx_http_cache_pilot_main_conf_t       *pmcf;
+        ngx_http_cache_pilot_index_purge_ctx_t  index_ctx;
 
-        ngx_http_cache_pilot_record_purge_request(
-            r, NGX_HTTP_CACHE_PILOT_PURGE_STATS_EXACT, 0);
-        fanout_used = 0;
-        purged_count = 1;
         index_ctx.cache = cache;
         index_ctx.zone = NULL;
         index_ctx.reader = NULL;
         index_ctx.log = r->connection->log;
 
-        /* Key-index fan-out: purge Vary variants sharing the same cache key. */
-        if (ngx_http_cache_pilot_key_index_ready(r, cache, &pmcf_m,
+        if (ngx_http_cache_pilot_key_index_ready(r, cache, &pmcf,
                 &index_ctx.zone, &index_ctx.reader) == NGX_OK) {
-            ngx_str_t    key_text;
-            ngx_str_t   *fp;
-            ngx_array_t *fan_paths;
-            ngx_int_t    purge_rc;
-            ngx_uint_t   ki;
-
-            if (ngx_http_cache_pilot_cache_key_text(r->pool, c, &key_text)
-                    == NGX_OK) {
-                ngx_http_cache_pilot_delete_index_path(&index_ctx, &c->file.name);
-                fan_paths = NULL;
-                if (ngx_http_cache_index_store_collect_paths_by_exact_key(
-                            index_ctx.reader, r->pool, &index_ctx.zone->zone_name,
-                            &key_text, &fan_paths, r->connection->log) == NGX_OK
-                        && fan_paths != NULL && fan_paths->nelts > 0) {
-                    fp = fan_paths->elts;
-                    for (ki = 0; ki < fan_paths->nelts; ki++) {
-                        purge_rc = ngx_http_cache_pilot_by_indexed_path(&index_ctx,
-                                   &fp[ki],
-                                   0);
-                        if (purge_rc == NGX_OK) {
-                            fanout_used = 1;
-                            purged_count++;
-                            continue;
-                        }
-
-                        if (purge_rc != NGX_DECLINED) {
-                            ngx_http_cache_pilot_release_updating(c);
-                            return NGX_ERROR;
-                        }
-                    }
-                }
-            }
+            ngx_http_cache_pilot_delete_index_path(&index_ctx, &c->file.name);
         }
-
-        if (fanout_used) {
-            ngx_http_cache_pilot_set_response_path(r,
-                                                   NGX_HTTP_CACHE_PILOT_PURGE_PATH_EXACT_KEY_FANOUT);
-            ngx_http_cache_pilot_record_key_index_exact_fanout(r);
-        }
-
-        ngx_http_cache_pilot_record_purge(r,
-                                          NGX_HTTP_CACHE_PILOT_PURGE_STATS_EXACT,
-                                          0,
-                                          purged_count);
     }
 
+    if (ngx_http_cache_pilot_purge_variants(r, 0, &variants) != NGX_OK) {
+        ngx_http_cache_pilot_release_updating(c);
+        return NGX_ERROR;
+    }
+
+    ngx_http_cache_pilot_record_exact(r, 0, variants, 1 + variants);
     ngx_http_cache_pilot_release_updating(c);
 
     return NGX_OK;
@@ -3195,20 +3211,11 @@ ngx_http_cache_pilot_exact_purge(ngx_http_request_t *r) {
 
 ngx_int_t
 ngx_http_cache_pilot_exact_purge_soft(ngx_http_request_t *r) {
-    ngx_int_t              fanout_used;
-    ngx_uint_t             purged_count;
-    ngx_int_t              purge_rc;
+    ngx_uint_t             variants;
     ngx_int_t              rc;
     ngx_int_t              cache_open_state;
     ngx_http_file_cache_t  *cache;
     ngx_http_cache_t       *c;
-    ngx_http_cache_pilot_main_conf_t *pmcf_m;
-    ngx_http_cache_index_zone_t       *tag_zone;
-    ngx_http_cache_index_store_t      *reader;
-    ngx_array_t                     *fan_paths;
-    ngx_str_t                       *fp;
-    ngx_str_t                        key_text;
-    ngx_uint_t                       ki;
     ngx_flag_t                       saw_updating;
     ngx_http_cache_pilot_request_ctx_t *ctx;
 
@@ -3237,14 +3244,7 @@ ngx_http_cache_pilot_exact_purge_soft(ngx_http_request_t *r) {
 #  endif
         break;
     case NGX_DECLINED:
-        if (ctx->error_cleared) {
-            ngx_http_cache_pilot_record_purge_request(
-                r, NGX_HTTP_CACHE_PILOT_PURGE_STATS_EXACT, 1);
-            return NGX_OK;
-        }
-        ngx_http_cache_pilot_set_decline_reason(
-            r, NGX_HTTP_CACHE_PILOT_DECLINE_NOT_FOUND);
-        return NGX_DECLINED;
+        return ngx_http_cache_pilot_exact_missing(r, 1, ctx->error_cleared);
 #  if (NGX_HAVE_FILE_AIO)
     case NGX_AGAIN:
         return NGX_AGAIN;
@@ -3269,14 +3269,7 @@ ngx_http_cache_pilot_exact_purge_soft(ngx_http_request_t *r) {
     if (!c->node->exists) {
         ngx_shmtx_unlock(&cache->shpool->mutex);
         ngx_http_cache_pilot_release_updating(c);
-        if (ctx->error_cleared) {
-            ngx_http_cache_pilot_record_purge_request(
-                r, NGX_HTTP_CACHE_PILOT_PURGE_STATS_EXACT, 1);
-            return NGX_OK;
-        }
-        ngx_http_cache_pilot_set_decline_reason(
-            r, NGX_HTTP_CACHE_PILOT_DECLINE_NOT_FOUND);
-        return NGX_DECLINED;
+        return ngx_http_cache_pilot_exact_missing(r, 1, ctx->error_cleared);
     }
 
     ngx_shmtx_unlock(&cache->shpool->mutex);
@@ -3285,16 +3278,12 @@ ngx_http_cache_pilot_exact_purge_soft(ngx_http_request_t *r) {
      * Update the on-disk header before expiring the SHM node.  If the write
      * fails, the SHM node is left untouched so SHM and disk stay consistent.
      */
-    rc = ngx_http_cache_pilot_soft_header(&c->file.name, r->connection->log);
+    rc = ngx_http_cache_pilot_soft_header(AT_FDCWD,
+                                          (const char *) c->file.name.data,
+                                          &c->file.name, r->connection->log);
     if (rc == NGX_DECLINED) {
-        if (ctx->error_cleared) {
-            ngx_http_cache_pilot_release_updating(c);
-            ngx_http_cache_pilot_record_purge_request(
-                r, NGX_HTTP_CACHE_PILOT_PURGE_STATS_EXACT, 1);
-            return NGX_OK;
-        }
-        ngx_http_cache_pilot_set_decline_reason(
-            r, NGX_HTTP_CACHE_PILOT_DECLINE_NOT_FOUND);
+        ngx_http_cache_pilot_release_updating(c);
+        return ngx_http_cache_pilot_exact_missing(r, 1, ctx->error_cleared);
     }
 
     if (rc != NGX_OK) {
@@ -3313,53 +3302,12 @@ ngx_http_cache_pilot_exact_purge_soft(ngx_http_request_t *r) {
                       "enable proxy_cache_lock and proxy_cache_use_stale updating to prevent backend bursts");
     }
 
-    fanout_used = 0;
-    purged_count = 1;
-    /* Key-index fan-out for soft purge: expire sibling Vary variants. */
-    pmcf_m = ngx_http_get_module_main_conf(r, ngx_http_cache_pilot_module);
-    if (ngx_http_cache_pilot_key_index_ready(r, cache, &pmcf_m,
-            &tag_zone, &reader) == NGX_OK) {
-        if (ngx_http_cache_pilot_cache_key_text(r->pool, c, &key_text)
-                == NGX_OK) {
-            fan_paths = NULL;
-            if (ngx_http_cache_index_store_collect_paths_by_exact_key(
-                        reader, r->pool, &tag_zone->zone_name, &key_text,
-                        &fan_paths, r->connection->log) == NGX_OK
-                    && fan_paths != NULL && fan_paths->nelts > 0) {
-                fp = fan_paths->elts;
-                for (ki = 0; ki < fan_paths->nelts; ki++) {
-                    purge_rc = ngx_http_cache_pilot_by_path(cache, &fp[ki], 1,
-                                                            r->connection->log);
-                    if (purge_rc == NGX_OK) {
-                        fanout_used = 1;
-                        purged_count++;
-                        continue;
-                    }
-
-                    if (purge_rc != NGX_DECLINED) {
-                        ngx_http_cache_pilot_release_updating(c);
-                        return NGX_ERROR;
-                    }
-                }
-            }
-        }
+    if (ngx_http_cache_pilot_purge_variants(r, 1, &variants) != NGX_OK) {
+        ngx_http_cache_pilot_release_updating(c);
+        return NGX_ERROR;
     }
 
-    {
-        ngx_http_cache_pilot_record_purge_request(
-            r, NGX_HTTP_CACHE_PILOT_PURGE_STATS_EXACT, 1);
-        if (fanout_used) {
-            ngx_http_cache_pilot_set_response_path(r,
-                                                   NGX_HTTP_CACHE_PILOT_PURGE_PATH_EXACT_KEY_FANOUT);
-            ngx_http_cache_pilot_record_key_index_exact_fanout(r);
-        }
-
-        ngx_http_cache_pilot_record_purge(r,
-                                          NGX_HTTP_CACHE_PILOT_PURGE_STATS_EXACT,
-                                          1,
-                                          purged_count);
-    }
-
+    ngx_http_cache_pilot_record_exact(r, 1, variants, 1 + variants);
     ngx_http_cache_pilot_release_updating(c);
 
     return NGX_OK;
@@ -3452,19 +3400,11 @@ ngx_http_cache_pilot_all(ngx_http_request_t *r, ngx_http_file_cache_t *cache) {
     ctx.cache = cache;
 
     /* Walk the tree and remove all the files */
-    ngx_tree_ctx_t  tree;
-    tree.init_handler = NULL;
-    tree.file_handler = cplcf->conf->soft
-                        ? ngx_http_cache_pilot_file_cache_soft_file
-                        : ngx_http_cache_pilot_file_cache_delete_file;
-    tree.pre_tree_handler = ngx_http_cache_pilot_file_cache_noop;
-    tree.post_tree_handler = ngx_http_cache_pilot_file_cache_noop;
-    tree.spec_handler = ngx_http_cache_pilot_file_cache_noop;
-    tree.data = &ctx;
-    tree.alloc = 0;
-    tree.log = ngx_cycle->log;
+    ctx.soft = cplcf->conf->soft;
 
-    if (ngx_walk_tree(&tree, &cache->path->name) != NGX_OK) {
+    if (ngx_http_cache_pilot_walk(&cache->path->name,
+                                  ngx_http_cache_pilot_file_cache_purge,
+                                  &ctx, ngx_cycle->log) != NGX_OK) {
         return NGX_ERROR;
     }
 
@@ -3487,7 +3427,6 @@ ngx_http_cache_pilot_partial(ngx_http_request_t *r, ngx_http_file_cache_t *cache
     ngx_str_t                            key;
     ngx_str_t                            key_prefix;
     ngx_int_t                            soft;
-    ngx_tree_ctx_t                       tree;
     ngx_http_cache_pilot_main_conf_t    *pmcf_idx;
     ngx_http_cache_pilot_index_purge_ctx_t index_ctx;
     ngx_array_t                         *idx_paths;
@@ -3563,7 +3502,8 @@ ngx_http_cache_pilot_partial(ngx_http_request_t *r, ngx_http_file_cache_t *cache
     used_index = 0;
     purged_count = 0;
     if (ngx_http_cache_pilot_key_index_ready(r, cache, &pmcf_idx,
-            &index_ctx.zone, &index_ctx.reader) == NGX_OK) {
+            &index_ctx.zone, &index_ctx.reader) == NGX_OK
+            && ngx_http_cache_pilot_index_complete(&index_ctx)) {
         idx_paths = NULL;
         if (ngx_http_cache_index_store_collect_paths_by_key_prefix(index_ctx.reader,
                 r->pool, &index_ctx.zone->zone_name, &key_prefix,
@@ -3630,7 +3570,7 @@ ngx_http_cache_pilot_partial(ngx_http_request_t *r, ngx_http_file_cache_t *cache
         tctx->request = r;
         tctx->partial.cache = cache;
         tctx->partial.key_len = key.len;
-        tctx->soft = soft;
+        tctx->partial.soft = soft;
 
         if (key.len > 0) {
             tctx->partial.key_partial = key.data;
@@ -3671,6 +3611,7 @@ ngx_http_cache_pilot_partial(ngx_http_request_t *r, ngx_http_file_cache_t *cache
 
     ngx_memzero(ctx, sizeof(ngx_http_cache_pilot_partial_ctx_t));
     ctx->cache = cache;
+    ctx->soft = soft;
     ctx->key_len = key.len;
 
     if (key.len > 0) {
@@ -3689,18 +3630,9 @@ ngx_http_cache_pilot_partial(ngx_http_request_t *r, ngx_http_file_cache_t *cache
                                            NGX_HTTP_CACHE_PILOT_PURGE_PATH_FILESYSTEM_FALLBACK);
 
     /* Walk the tree and remove all the files matching key_partial */
-    tree.init_handler = NULL;
-    tree.file_handler = soft
-                        ? ngx_http_cache_pilot_file_cache_soft_partial_file
-                        : ngx_http_cache_pilot_file_cache_delete_partial_file;
-    tree.pre_tree_handler = ngx_http_cache_pilot_file_cache_noop;
-    tree.post_tree_handler = ngx_http_cache_pilot_file_cache_noop;
-    tree.spec_handler = ngx_http_cache_pilot_file_cache_noop;
-    tree.data = ctx;
-    tree.alloc = 0;
-    tree.log = ngx_cycle->log;
-
-    if (ngx_walk_tree(&tree, &cache->path->name) != NGX_OK) {
+    if (ngx_http_cache_pilot_walk(&cache->path->name,
+                                  ngx_http_cache_pilot_file_cache_purge_partial,
+                                  ctx, ngx_cycle->log) != NGX_OK) {
         return NGX_ERROR;
     }
 
@@ -3941,8 +3873,12 @@ ngx_http_cache_pilot_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child) {
     clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
     pmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_cache_pilot_module);
 
+    /* Stays unset on levels without a cache, so that locations can decide. */
+    if (conf->cache_index == NGX_CONF_UNSET) {
+        conf->cache_index = prev->cache_index;
+    }
+
     if (conf->cache_index == NGX_CONF_UNSET
-            && prev->cache_index == NGX_CONF_UNSET
             && ngx_http_cache_index_store_configured(pmcf)
             && ngx_http_cache_pilot_location_uses_cache(cf)) {
         conf->cache_index = 1;
@@ -3951,7 +3887,6 @@ ngx_http_cache_pilot_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child) {
     resptype = conf->resptype;
     ngx_conf_merge_uint_value(conf->resptype, prev->resptype, NGX_RESPONSE_TYPE_JSON);
     conf->resptype_configured = resptype != NGX_CONF_UNSET_UINT;
-    ngx_conf_merge_value(conf->cache_index, prev->cache_index, 0);
     ngx_conf_merge_str_value(conf->purge_mode_header, prev->purge_mode_header, "");
 
     if (conf->cache_tag_headers == NULL) {

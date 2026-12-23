@@ -2,6 +2,18 @@
 
 ## UNRELEASED
 
+### Security
+
+- Purges and index bootstrap no longer follow symbolic links inside the cache directory (CVE-2026-108981, inherited from `ngx_cache_purge`). Previously anyone able to write to the cache directory, such as an application running as the nginx user, could make `purge_all` delete files outside it, or soft and wildcard purges modify or remove them.
+- Index bootstrap reads the whole cache key, so purging a key no longer also purges longer keys that extend it after a newline, and no longer reads cache tags from response bodies.
+
+### Upgrade notes
+
+- Cache subdirectories that are symbolic links are now skipped, and `purge_all` leaves files that are not nginx cache files in place.
+- Indexing is now enabled by default for cached locations, as documented. It uses memory from `cache_pilot_index_zone_size`; set `cache_pilot_index off;` to opt out.
+- Cache tags are now case-sensitive when deduplicated, matching how they are purged.
+- Wildcard purges walk the disk until the index is complete.
+
 ### Added
 
 - CI builds, tests, and benchmarks against nginx `1.30.9` (latest stable) and `1.31.11` (latest mainline); source builds and the full `Test::Nginx` suite pass on both versions.
@@ -14,6 +26,15 @@
 
 ### Fixed
 
+- Reloading with an index zone too small for the cache no longer leaves nginx without worker processes.
+- Workers no longer crash-loop with `error_log ... debug` while waiting for the cache loader.
+- `cache_pilot_index` is now on by default when a cache is configured inside a `location`.
+- Exact purges reach indexed `Vary` variants even when the purge request selects a variant that is not cached.
+- Tag purges find responses whose tag headers are hidden with `proxy_hide_header`.
+- Purge requests, uncacheable responses and failed upstream requests no longer overwrite or add index entries.
+- Responses cached by subrequests (slices, SSI includes, background updates) are now indexed. The module's header filter was never installed.
+- Purging tag `abc` works when the response also carries `Abc`.
+- Soft exact purges with `Vary` variants no longer count one file twice.
 - Exact hard and soft purges now clear cached upstream error nodes (`error_page` intercepted statuses and cached 502/504 entries) and any expired file underneath instead of failing with HTTP `500`.
 - Inline purge protocol selection now matches the location's own `*_pass` upstream (and prefers a `*_pass` set inside an `if` block over a parent-copied one) instead of short-circuiting on fixed protocol table order.
 
