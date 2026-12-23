@@ -446,7 +446,7 @@ Until the index is ready, tag and wildcard purges read the cache files, so autom
       "size": 35184,
       "max_size": 2251799813685247,
       "cold": false,
-      "entries": { "total": 4815, "valid": 0, "expired": 4815, "updating": 0 },
+      "entries": { "total": 4815, "valid": 3120, "expired": 1583, "updating": 2, "unknown": 110 },
       "index": {
         "state": "ready",
         "state_code": 2,
@@ -476,7 +476,7 @@ Until the index is ready, tag and wildcard purges read the cache files, so autom
 - `zone_size_bytes{zone}`: gauge, current zone usage
 - `zone_max_size_bytes{zone}`: gauge, configured maximum nginx cache zone size
 - `zone_cold{zone}`: gauge, `1` while the cache loader is still warming the zone
-- `zone_entries{zone,state}`: gauge, entry count by state (`valid`, `expired`, `updating`)
+- `zone_entries{zone,state}`: gauge, entry count by state (`valid`, `expired`, `updating`, `unknown`)
 - `index_max_size_bytes{zone}`: gauge, configured maximum index size
 - `index_alloc_failures_total`: counter, shared-memory allocation failures
 - `index_last_bootstrap_at_seconds{zone}`, `index_last_updated_at_seconds{zone}`: gauges, Unix epoch timestamps

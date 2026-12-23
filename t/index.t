@@ -7,6 +7,7 @@ use strict;
 use warnings;
 
 use FindBin;
+use IO::Socket::INET;
 use Test::More;
 
 use lib "$FindBin::Bin/lib";
@@ -214,6 +215,135 @@ CONF
     like($res->{content}, qr/"reused-persisted-index".*"tag": \{"hard": 1\b/,
         'purged from the index');
     stop_nginx('defaults');
+};
+
+subtest 'stats tell valid entries from expired ones' => sub {
+    my $block = <<"CONF";
+    proxy_cache_path $root/expiry keys_zone=expiry:1m;
+    server { listen $origin; location / { add_header Cache-Tag group; return 200 "ok"; } }
+    server {
+        listen $port;
+        proxy_cache_valid 200 10m;
+        proxy_cache_key \$uri;
+        add_header X-Cache \$upstream_cache_status;
+        cache_pilot_purge_mode_header X-Mode;
+        location = /stats { cache_pilot_stats expiry; }
+        location / {
+            proxy_pass http://127.0.0.1:$origin;
+            proxy_cache expiry;
+            proxy_cache_purge \$pm;
+        }
+    }
+CONF
+    my $counts = sub {
+        my ($valid, $expired, $name) = @_;
+        like(req('GET', "$main/stats")->{content},
+            qr/"valid":$valid,"expired":$expired,"updating":0,"unknown":0\}/, $name);
+    };
+
+    start_nginx('expiry', $port, $block) or BAIL_OUT('nginx does not start');
+    prime("$main/$_") for qw(a b c);
+    $counts->(3, 0, 'stored responses are valid');
+
+    req('PURGE', "$main/a", 'X-Mode' => 'soft');
+    $counts->(2, 1, 'exact soft purge');
+    req('PURGE', "$main/b*", 'X-Mode' => 'soft');
+    $counts->(1, 2, 'wildcard soft purge');
+    req('PURGE', "$main/zz", 'Cache-Tag' => 'group', 'X-Mode' => 'soft');
+    $counts->(0, 3, 'tag soft purge');
+
+    is(cache_status("$main/a"), 'EXPIRED', 'fetched again');
+    $counts->(1, 2, 'valid again once stored');
+
+    stop_nginx('expiry');
+    start_nginx('expiry', $port, $block) or BAIL_OUT('nginx does not restart');
+    is(cache_status("$main/a"), 'HIT', 'kept across a restart');
+    is(cache_status("$main/b"), 'EXPIRED', 'still purged after a restart');
+    $counts->(2, 0, 'entries read from disk are counted by their files');
+    stop_nginx('expiry');
+};
+
+subtest 'stats stay right through revalidation, restarts and slow clients' => sub {
+    mkdir "$root/www" or die $!;
+    spew("$root/www/$_", "content of $_") for qw(a bg aged);
+    spew("$root/www/large", 'x' x (30 * 1024 * 1024));
+    my $dead = free_port();
+    my $block = sub {
+        my ($upstream) = @_;
+        return <<"CONF";
+    proxy_cache_path $root/reval keys_zone=reval:1m;
+    server {
+        listen $origin;
+        root $root/www;
+        location = /aged { add_header Cache-Control max-age=600; }
+    }
+    server {
+        listen $port;
+        proxy_cache reval;
+        proxy_cache_valid 200 10m;
+        proxy_cache_key \$uri;
+        proxy_cache_revalidate on;
+        proxy_cache_purge \$pm;
+        proxy_cache_use_stale error timeout;
+        add_header X-Cache \$upstream_cache_status;
+        cache_pilot_purge_mode_header X-Mode;
+        location = /stats { cache_pilot_stats reval; }
+        location / { proxy_pass http://127.0.0.1:$upstream; }
+        location = /bg {
+            proxy_pass http://127.0.0.1:$upstream;
+            proxy_cache_use_stale updating;
+            proxy_cache_background_update on;
+        }
+    }
+CONF
+    };
+    my $counts = sub {
+        my ($valid, $expired, $name) = @_;
+        my $want = qr/"valid":$valid,"expired":$expired,"updating":0,"unknown":0\}/;
+        ok(wait_until(sub { req('GET', "$main/stats")->{content} =~ $want }), $name);
+    };
+    my $soft = sub { req('PURGE', "$main$_[0]", 'X-Mode' => 'soft') };
+
+    start_nginx('reval', $port, $block->($origin)) or BAIL_OUT('nginx does not start');
+    prime("$main/a");
+
+    $soft->('/a');
+    is(cache_status("$main/a"), 'REVALIDATED', 'revalidated');
+    $counts->(1, 0, 'valid after revalidation');
+
+    my $modified = req('GET', "$main/a")->{headers}{'last-modified'};
+    $soft->('/a');
+    is(req('GET', "$main/a", 'If-Modified-Since' => $modified)->{status}, 304,
+        'the client has it already');
+    $counts->(1, 0, 'valid after revalidating for a conditional request');
+
+    prime("$main/bg");
+    $soft->('/bg');
+    is(cache_status("$main/bg"), 'STALE', 'stale while refreshing');
+    ok(wait_until(sub { cache_status("$main/bg") eq 'HIT' }), 'refreshed');
+    $counts->(2, 0, 'valid after a background update');
+
+    prime("$main/aged");
+    $soft->('/aged');
+    stop_nginx('reval');
+    start_nginx('reval', $port, $block->($dead)) or BAIL_OUT('nginx does not restart');
+    is(cache_status("$main/aged"), 'STALE', 'origin is away');
+    is(req('HEAD', "$main/a")->{headers}{'x-cache'}, 'HIT', 'HEAD hit');
+    $counts->(1, 1, 'hits after a restart count the expiry in the file');
+    stop_nginx('reval');
+
+    start_nginx('reval', $port, $block->($origin)) or BAIL_OUT('nginx does not restart');
+    my $slow = IO::Socket::INET->new(PeerAddr => "127.0.0.1:$port") or die $!;
+    my $before = cache_files("$root/reval");
+    print {$slow} "GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    ok(wait_until(sub { cache_files("$root/reval") > $before }), 'stored');
+    $soft->('/large');
+    1 while sysread($slow, my $chunk, 1 << 20);
+    close $slow;
+    like(req('GET', "$main/stats")->{content},
+        qr/"valid":0,"expired":1,"updating":0,"unknown":\d/,
+        'a purge during a slow download stays');
+    stop_nginx('reval');
 };
 
 subtest 'a purge that cannot delete a file is not reported as done' => sub {

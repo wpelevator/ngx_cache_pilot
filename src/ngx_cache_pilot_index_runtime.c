@@ -30,10 +30,8 @@ static ngx_http_output_body_filter_pt  ngx_http_next_cache_pilot_index_body_filt
 static ngx_flag_t  ngx_http_cache_pilot_index_filters_installed;
 
 static ngx_int_t ngx_http_cache_pilot_index_header_filter(ngx_http_request_t *r);
-#if (NGX_LINUX)
 static ngx_flag_t ngx_http_cache_pilot_index_response_stored(
     ngx_http_request_t *r);
-#endif
 static ngx_int_t ngx_http_cache_pilot_index_list_tags(ngx_http_request_t *r,
         ngx_http_cache_pilot_loc_conf_t *cplcf, ngx_list_t *headers,
         ngx_array_t *tags);
@@ -107,8 +105,6 @@ ngx_http_cache_pilot_index_response_tags(ngx_http_request_t *r,
 }
 
 
-#if (NGX_LINUX)
-
 /*
  * "updated" is also set when nginx discards the temporary file, so repeat the
  * rule ngx_http_upstream_process_request() uses to keep a response.
@@ -132,8 +128,93 @@ ngx_http_cache_pilot_index_response_stored(ngx_http_request_t *r) {
                == p->temp_file->offset - (off_t) r->cache->body_start);
 }
 
-#endif
+/*
+ * nginx keeps the expiry of a stored response in its file and leaves the node's
+ * valid_sec for cached errors, so record it on the node for the stats.  The node
+ * is looked up again by key, as it is not held once the request is finalized.
+ * The expiry is only written over the value seen before, so that a soft purge
+ * or a newer response made in the meantime stands.
+ */
+static void
+ngx_http_cache_pilot_set_expiry(ngx_http_cache_t *c, time_t before,
+                                time_t expiry) {
+    ngx_http_file_cache_node_t  *node;
 
+    ngx_shmtx_lock(&c->file_cache->shpool->mutex);
+
+    node = ngx_http_cache_pilot_lookup(c->file_cache, c->key);
+    if (node != NULL && node->exists && !node->error
+            && node->valid_sec == before) {
+        node->valid_sec = expiry > 0 ? expiry : NGX_HTTP_CACHE_PILOT_EXPIRED;
+    }
+
+    ngx_shmtx_unlock(&c->file_cache->shpool->mutex);
+}
+
+/*
+ * Runs with the response header, while the node is held.  A hit can only fill a
+ * gap, and takes the expiry from the file: c->valid_sec has been recalculated
+ * from the stored headers by then.
+ */
+static void
+ngx_http_cache_pilot_expiry_start(ngx_http_request_t *r) {
+    ngx_http_cache_t                    *c;
+    ngx_http_file_cache_header_t        *h;
+    ngx_http_cache_pilot_request_ctx_t  *ctx;
+
+    c = r->cache;
+    if (c == NULL || c->file_cache == NULL || r->upstream == NULL
+            || c->updated || c->node == NULL) {
+        return;
+    }
+
+    if (r->cached
+            && r->upstream->cache_status != NGX_HTTP_CACHE_REVALIDATED) {
+        if (c->node->valid_sec == 0 && c->buf != NULL) {
+            h = (ngx_http_file_cache_header_t *) c->buf->start;
+            ngx_http_cache_pilot_set_expiry(c, 0, h->valid_sec);
+        }
+
+        return;
+    }
+
+    ctx = ngx_http_cache_pilot_get_request_ctx(r);
+    if (ctx != NULL) {
+        ctx->expiry_before = c->node->valid_sec;
+        ctx->expiry_pending = 1;
+    }
+}
+
+/*
+ * Records a new expiry once: with the first output after the response is stored,
+ * or at the end of the request.  A revalidated response has its new expiry only
+ * at the end.
+ */
+static void
+ngx_http_cache_pilot_expiry_finish(ngx_http_request_t *r, ngx_flag_t final) {
+    ngx_http_cache_t                    *c;
+    ngx_http_cache_pilot_request_ctx_t  *ctx;
+
+    c = r->cache;
+    ctx = ngx_http_get_module_ctx(r, ngx_http_cache_pilot_module);
+    if (c == NULL || r->upstream == NULL || ctx == NULL
+            || !ctx->expiry_pending) {
+        return;
+    }
+
+    if (r->upstream->cache_status == NGX_HTTP_CACHE_REVALIDATED) {
+        if (!final) {
+            return;
+        }
+
+    } else if (r->cached || !c->updated || !r->upstream->cacheable
+               || !ngx_http_cache_pilot_index_response_stored(r)) {
+        return;
+    }
+
+    ctx->expiry_pending = 0;
+    ngx_http_cache_pilot_set_expiry(c, ctx->expiry_before, c->valid_sec);
+}
 
 /*
  * Commit the SHM index entry for a freshly written cache file.  This happens
@@ -238,6 +319,8 @@ static void
 ngx_http_cache_pilot_index_commit(ngx_http_request_t *r) {
     ngx_http_cache_pilot_request_ctx_t  *ctx;
 
+    ngx_http_cache_pilot_expiry_finish(r, 1);
+
     ctx = ngx_http_get_module_ctx(r, ngx_http_cache_pilot_module);
     if (ctx != NULL && ctx->index_done) {
         return;
@@ -302,6 +385,8 @@ static ngx_int_t
 ngx_http_cache_pilot_index_header_filter(ngx_http_request_t *r) {
     ngx_pool_cleanup_t   *cln;
 
+    ngx_http_cache_pilot_expiry_start(r);
+
     if (r != r->main && r->cache != NULL && r->upstream != NULL
             && r->upstream->cacheable) {
         cln = ngx_pool_cleanup_add(r->pool, sizeof(ngx_http_request_t *));
@@ -319,6 +404,8 @@ ngx_http_cache_pilot_index_header_filter(ngx_http_request_t *r) {
 
 static ngx_int_t
 ngx_http_cache_pilot_index_body_filter(ngx_http_request_t *r, ngx_chain_t *in) {
+    ngx_http_cache_pilot_expiry_finish(r, 0);
+
 #if (NGX_LINUX)
     ngx_http_cache_pilot_index_output(r);
 #endif
