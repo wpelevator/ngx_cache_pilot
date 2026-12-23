@@ -97,6 +97,9 @@ typedef struct {
     /* indexing of the response being stored */
     ngx_uint_t                    index_seq;
     ngx_flag_t                    index_done;
+    /* expiry of the response being stored or revalidated, for the stats */
+    time_t                        expiry_before;
+    ngx_flag_t                    expiry_pending;
     ngx_uint_t                    purged_exact_hard;
     ngx_uint_t                    purged_exact_soft;
     ngx_uint_t                    purged_wildcard_hard;

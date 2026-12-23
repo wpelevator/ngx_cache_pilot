@@ -449,7 +449,7 @@ ngx_http_cache_pilot_soft_path(ngx_http_file_cache_t *cache, int dirfd,
 
         node = ngx_http_cache_pilot_lookup(cache, key);
         if (node != NULL && node->exists) {
-            node->valid_sec = NGX_HTTP_CACHE_PILOT_EXPIRED;
+            node->valid_sec = ngx_time();
         }
 
         ngx_shmtx_unlock(&cache->shpool->mutex);
@@ -1071,7 +1071,7 @@ ngx_http_cache_pilot_exact_purge_soft(ngx_http_request_t *r) {
 
     ngx_shmtx_lock(&cache->shpool->mutex);
     c->valid_sec = 0;
-    c->node->valid_sec = NGX_HTTP_CACHE_PILOT_EXPIRED;
+    c->node->valid_sec = ngx_time();
     ngx_shmtx_unlock(&cache->shpool->mutex);
 
     if (saw_updating && !c->updating) {
