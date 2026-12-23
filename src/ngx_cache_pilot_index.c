@@ -48,14 +48,17 @@ ngx_http_cache_index_request_headers(ngx_http_request_t *r, ngx_array_t **tags) 
     ngx_str_t                        *wanted;
     ngx_uint_t                        i, j;
     ngx_array_t                      *result;
-    ngx_flag_t                        present;
+    ngx_flag_t                        present, enabled;
+    static ngx_str_t                  known[] = {
+        ngx_string("Surrogate-Key"),
+        ngx_string("Cache-Tag"),
+        ngx_string("Cache-Groups")
+    };
 
     cplcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_pilot_module);
 
-    if (!ngx_http_cache_index_location_enabled(cplcf)) {
-        *tags = NULL;
-        return NGX_DECLINED;
-    }
+    enabled = ngx_http_cache_index_location_enabled(cplcf);
+    *tags = NULL;
 
     result = ngx_array_create(r->pool, 4, sizeof(ngx_str_t));
     if (result == NULL) {
@@ -78,6 +81,14 @@ ngx_http_cache_index_request_headers(ngx_http_request_t *r, ngx_array_t **tags) 
             i = 0;
         }
 
+        for (j = 0; j < sizeof(known) / sizeof(known[0]); j++) {
+            if (header[i].key.len == known[j].len
+                    && ngx_strncasecmp(header[i].key.data, known[j].data,
+                                       known[j].len) == 0) {
+                present = 1;
+            }
+        }
+
         for (j = 0; j < cplcf->cache_tag_headers->nelts; j++) {
             if (header[i].key.len != wanted[j].len) {
                 continue;
@@ -89,6 +100,10 @@ ngx_http_cache_index_request_headers(ngx_http_request_t *r, ngx_array_t **tags) 
             }
 
             present = 1;
+
+            if (!enabled) {
+                continue;
+            }
 
             if (ngx_http_cache_index_extract_header(r->pool, &wanted[j],
                                                     header[i].value.data,

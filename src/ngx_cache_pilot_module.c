@@ -383,6 +383,10 @@ static ngx_int_t
 ngx_http_cache_pilot_init_module(ngx_cycle_t *cycle) {
     if (ngx_get_conf(cycle->conf_ctx, ngx_http_module) != NULL) {
         ngx_http_cache_pilot_index_init_filters();
+        ngx_http_cache_index_store_configure(
+            ngx_http_cycle_get_module_main_conf(cycle,
+                                                ngx_http_cache_pilot_module),
+            cycle->log);
     }
 
     return NGX_OK;
@@ -656,7 +660,7 @@ ngx_http_cache_pilot_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child) {
     }
 
     if (conf->cache_tag_headers == NULL) {
-        conf->cache_tag_headers = ngx_array_create(cf->pool, 3, sizeof(ngx_str_t));
+        conf->cache_tag_headers = ngx_array_create(cf->pool, 2, sizeof(ngx_str_t));
         if (conf->cache_tag_headers == NULL) {
             return NGX_CONF_ERROR;
         }
@@ -672,12 +676,6 @@ ngx_http_cache_pilot_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child) {
             return NGX_CONF_ERROR;
         }
         ngx_str_set(header, "Cache-Tag");
-
-        header = ngx_array_push(conf->cache_tag_headers);
-        if (header == NULL) {
-            return NGX_CONF_ERROR;
-        }
-        ngx_str_set(header, "Cache-Groups");
     }
 
     has_local_purge_handler = (conf->conf != NGX_CONF_UNSET_PTR);

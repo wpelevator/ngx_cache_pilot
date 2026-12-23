@@ -69,6 +69,7 @@ struct ngx_http_cache_pilot_partial_ctx_s {
     ngx_uint_t key_len;
     ngx_uint_t purged;
     ngx_flag_t soft;
+    ngx_flag_t failed;    /* a file that should have been purged was not */
 };
 
 struct ngx_http_cache_pilot_index_purge_ctx_s {
