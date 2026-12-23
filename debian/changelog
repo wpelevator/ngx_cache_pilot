@@ -2,9 +2,9 @@ libnginx-mod-http-cache-pilot (2.1.0-1) unstable; urgency=high
 
   * Security: purges and index bootstrap no longer follow symbolic links inside
     the cache directory (CVE-2026-108981).
-  * Upgrade: restart nginx after installing. Locations are indexed
-    automatically only when cache_pilot_index_zone_size is set, and a tag purge
-    that cannot be honoured is declined instead of purging something else.
+  * Upgrade: restart nginx after installing. Cached locations are indexed by
+    default, and a tag purge that cannot be honoured is declined instead of
+    purging something else.
   * Build the index in one worker, rebuild it when tag headers change, and drop
     entries for files that are gone.
   * Run large purges in batches; read cache files when the index is incomplete.

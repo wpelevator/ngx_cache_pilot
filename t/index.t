@@ -192,6 +192,30 @@ subtest 'changed tag headers are indexed after a reload' => sub {
     stop_nginx('main');
 };
 
+subtest 'locations are indexed without any index directive' => sub {
+    my $block = <<"CONF";
+    proxy_cache_path $root/defaults keys_zone=defaults:1m;
+    server { listen $origin; location / { add_header Cache-Tag group; return 200 "ok"; } }
+    server {
+        listen $port;
+        proxy_cache_valid 200 10m;
+        proxy_cache_key \$uri;
+        add_header X-Cache \$upstream_cache_status;
+        location / {
+            proxy_pass http://127.0.0.1:$origin;
+            proxy_cache defaults;
+            proxy_cache_purge \$pm;
+        }
+    }
+CONF
+    start_nginx('defaults', $port, $block) or BAIL_OUT('nginx does not start');
+    prime("$main/a");
+    my $res = req('PURGE', "$main/zz", 'Cache-Tag' => 'group');
+    like($res->{content}, qr/"reused-persisted-index".*"tag": \{"hard": 1\b/,
+        'purged from the index');
+    stop_nginx('defaults');
+};
+
 subtest 'a purge that cannot delete a file is not reported as done' => sub {
     plan skip_all => 'needs root to start an unprivileged worker' if $> != 0;
     my $files = "$root/failed";

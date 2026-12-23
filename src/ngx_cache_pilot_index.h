@@ -133,7 +133,6 @@ typedef struct {
 
 typedef struct {
     size_t                                 index_shm_size;
-    ngx_flag_t                    index_by_default;
     ngx_shm_zone_t                        *index_zone;
     ngx_array_t                           *zones;
     /* Metrics shared-memory zone and pointer (set in init_process) */

@@ -542,8 +542,6 @@ char *
 ngx_http_cache_pilot_init_main_conf(ngx_conf_t *cf, void *conf) {
     ngx_http_cache_pilot_main_conf_t  *pmcf = conf;
 
-    /* Locations are indexed by default only once the size is chosen. */
-    pmcf->index_by_default = pmcf->index_shm_size != NGX_CONF_UNSET_SIZE;
     ngx_conf_init_size_value(pmcf->index_shm_size, NGX_HTTP_CACHE_INDEX_SHM_SIZE);
 
 #if (NGX_LINUX)
@@ -647,7 +645,6 @@ ngx_http_cache_pilot_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child) {
     }
 
     if (conf->cache_index == NGX_CONF_UNSET
-            && pmcf->index_by_default
             && ngx_http_cache_index_store_configured(pmcf)
             && ngx_http_cache_pilot_location_uses_cache(cf)) {
         conf->cache_index = 1;

@@ -383,7 +383,7 @@ Usage scales with the number of indexed files, the number of distinct cache keys
 ### `cache_pilot_index`
 
 - **syntax**: `cache_pilot_index on|off`
-- **default**: `on` for a purge-enabled location that uses an upstream cache when `cache_pilot_index_zone_size` is set, otherwise `off`. `cache_pilot_index on;` without the size uses a 32m zone.
+- **default**: `on` for a purge-enabled location that uses an upstream cache, on Linux. No directive is needed; the index zone is then 32m.
 - **context**: `http`, `server`, `location`
 
 Index the cache used by this purge-enabled location, which enables tag purges, exact-key fanout, and index-assisted wildcard purges.

@@ -12,8 +12,7 @@
 ### Upgrade notes
 
 - Restart nginx or do a binary upgrade after installing: a reload keeps the old module, and the symbolic link fix with it.
-- Locations are indexed automatically only when `cache_pilot_index_zone_size` is set. 2.0.0 also indexed, without it, locations whose cache was configured at `server` or `http` level: add the directive there to keep tag purges, which otherwise answer `412`.
-- Indexing now also covers caches configured inside a `location`, once the size is set. Size it for the number of cached files. `cache_pilot_index on;` enables a location without it. It uses shared memory; `cache_pilot_index off;` opts a location out.
+- Indexing is on by default for every purge-enabled location with a cache, now also when the cache is configured inside a `location`. No directive is needed. The default 32m index holds in the order of 70,000 files: raise `cache_pilot_index_zone_size` for larger caches, or set `cache_pilot_index off;` to opt a location out.
 - Large purges are answered when they finish, so allow for that in the purge client's timeout.
 - Cache subdirectories that are symbolic links are now skipped, and `purge_all` leaves files that are not nginx cache files in place.
 - Cache tags are now case-sensitive when deduplicated, matching how they are purged.
