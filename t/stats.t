@@ -307,7 +307,7 @@ qr/\[(warn|error|crit|alert|emerg)\]/
 --- response_body_like eval
 [
     'root',
-    '"entries":\{"total":1,"valid":[0-9]+,"expired":[0-9]+,"updating":0\}',
+    '"entries":\{"total":1,"valid":[0-9]+,"expired":[0-9]+,"updating":0,"unknown":[0-9]+\}',
 ]
 --- timeout: 10
 --- no_error_log eval
@@ -344,7 +344,7 @@ GET /_stats
 --- error_code: 200
 --- response_headers
 Content-Type: application/json
---- response_body_like: "stats_test":\{.*"cold":(true|false).*,"entries":\{"total":[0-9]+,"valid":[0-9]+,"expired":[0-9]+,"updating":[0-9]+\}
+--- response_body_like: "stats_test":\{.*"cold":(true|false).*,"entries":\{"total":[0-9]+,"valid":[0-9]+,"expired":[0-9]+,"updating":[0-9]+,"unknown":[0-9]+\}
 --- timeout: 10
 --- no_error_log eval
 qr/\[(warn|error|crit|alert|emerg)\]/
@@ -397,7 +397,7 @@ qr/\[(warn|error|crit|alert|emerg)\]/
     'root',
     'root',
     '{"key": ',
-    '"stats_walk_test":\{"size":0,[^}]*"entries":\{"total":0,"valid":0,"expired":0,"updating":0\}',
+    '"stats_walk_test":\{"size":0,[^}]*"entries":\{"total":0,"valid":0,"expired":0,"updating":0,"unknown":0\}',
 ]
 --- timeout: 10
 --- no_error_log eval

@@ -50,6 +50,9 @@
     #define ngx_http_cache_pilot_request_terminated(r) 0
 #endif
 
+/* A node valid_sec in the past; 0 means the expiry is not known. */
+#define NGX_HTTP_CACHE_PILOT_EXPIRED 1
+
 #define NGX_RESPONSE_TYPE_JSON 1
 #define NGX_RESPONSE_TYPE_TEXT 2
 
@@ -112,6 +115,10 @@ ngx_int_t ngx_http_cache_pilot_dispatch_special(
 ngx_http_cache_pilot_request_ctx_t *ngx_http_cache_pilot_get_request_ctx(
     ngx_http_request_t *r);
 void ngx_http_cache_pilot_handler(ngx_http_request_t *r);
+#if (NGX_HTTP_CACHE)
+ngx_http_file_cache_node_t *ngx_http_cache_pilot_lookup(
+    ngx_http_file_cache_t *cache, u_char *key);
+#endif
 ngx_int_t ngx_http_cache_pilot_init(
     ngx_http_request_t *r, ngx_http_file_cache_t *cache, ngx_http_complex_value_t *cache_key);
 char *ngx_http_cache_pilot_protocol_attach(

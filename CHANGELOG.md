@@ -2,6 +2,14 @@
 
 ## UNRELEASED
 
+### Added
+
+- `unknown` count in the cache entry stats: entries loaded from disk and not stored or served since.
+
+### Fixed
+
+- Cache entry stats counted every stored response as `expired`, and none as `valid`.
+
 ## 2.1.0 - 2026-12-23
 
 ### Security

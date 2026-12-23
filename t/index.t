@@ -216,6 +216,52 @@ CONF
     stop_nginx('defaults');
 };
 
+subtest 'stats tell valid entries from expired ones' => sub {
+    my $block = <<"CONF";
+    proxy_cache_path $root/expiry keys_zone=expiry:1m;
+    server { listen $origin; location / { add_header Cache-Tag group; return 200 "ok"; } }
+    server {
+        listen $port;
+        proxy_cache_valid 200 10m;
+        proxy_cache_key \$uri;
+        add_header X-Cache \$upstream_cache_status;
+        cache_pilot_purge_mode_header X-Mode;
+        location = /stats { cache_pilot_stats expiry; }
+        location / {
+            proxy_pass http://127.0.0.1:$origin;
+            proxy_cache expiry;
+            proxy_cache_purge \$pm;
+        }
+    }
+CONF
+    my $counts = sub {
+        my ($valid, $expired, $name) = @_;
+        like(req('GET', "$main/stats")->{content},
+            qr/"valid":$valid,"expired":$expired,"updating":0,"unknown":0\}/, $name);
+    };
+
+    start_nginx('expiry', $port, $block) or BAIL_OUT('nginx does not start');
+    prime("$main/$_") for qw(a b c);
+    $counts->(3, 0, 'stored responses are valid');
+
+    req('PURGE', "$main/a", 'X-Mode' => 'soft');
+    $counts->(2, 1, 'exact soft purge');
+    req('PURGE', "$main/b*", 'X-Mode' => 'soft');
+    $counts->(1, 2, 'wildcard soft purge');
+    req('PURGE', "$main/zz", 'Cache-Tag' => 'group', 'X-Mode' => 'soft');
+    $counts->(0, 3, 'tag soft purge');
+
+    is(cache_status("$main/a"), 'EXPIRED', 'fetched again');
+    $counts->(1, 2, 'valid again once stored');
+
+    stop_nginx('expiry');
+    start_nginx('expiry', $port, $block) or BAIL_OUT('nginx does not restart');
+    is(cache_status("$main/a"), 'HIT', 'kept across a restart');
+    is(cache_status("$main/b"), 'EXPIRED', 'still purged after a restart');
+    $counts->(2, 0, 'entries read from disk are counted by their files');
+    stop_nginx('expiry');
+};
+
 subtest 'a purge that cannot delete a file is not reported as done' => sub {
     plan skip_all => 'needs root to start an unprivileged worker' if $> != 0;
     my $files = "$root/failed";

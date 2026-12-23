@@ -19,6 +19,7 @@ typedef struct {
     ngx_uint_t entries_valid;
     ngx_uint_t entries_expired;
     ngx_uint_t entries_updating;
+    ngx_uint_t entries_unknown;
     ngx_uint_t index_state;
     ngx_uint_t has_index;
     time_t     index_last_updated_at;
@@ -33,7 +34,8 @@ typedef struct {
 static void
 ngx_http_cache_pilot_walk_rbtree(ngx_rbtree_node_t *node,
                                  ngx_rbtree_node_t *sentinel, time_t now,
-                                 ngx_uint_t *valid, ngx_uint_t *expired, ngx_uint_t *updating) {
+                                 ngx_uint_t *valid, ngx_uint_t *expired, ngx_uint_t *updating,
+                                 ngx_uint_t *unknown) {
     ngx_http_file_cache_node_t *fcn;
 
     if (node == sentinel) {
@@ -41,9 +43,9 @@ ngx_http_cache_pilot_walk_rbtree(ngx_rbtree_node_t *node,
     }
 
     ngx_http_cache_pilot_walk_rbtree(node->left,  sentinel, now,
-                                     valid, expired, updating);
+                                     valid, expired, updating, unknown);
     ngx_http_cache_pilot_walk_rbtree(node->right, sentinel, now,
-                                     valid, expired, updating);
+                                     valid, expired, updating, unknown);
 
     fcn = (ngx_http_file_cache_node_t *) node;
 
@@ -59,7 +61,11 @@ ngx_http_cache_pilot_walk_rbtree(ngx_rbtree_node_t *node,
     }
 #endif
 
-    if (fcn->valid_sec > now) {
+    /* Not stored or served since it was loaded from disk. */
+    if (fcn->valid_sec == 0) {
+        (*unknown)++;
+
+    } else if (fcn->valid_sec > now) {
         (*valid)++;
     } else {
         (*expired)++;
@@ -92,6 +98,7 @@ ngx_http_cache_pilot_snapshot_zone(ngx_http_cache_pilot_stat_zone_t *sz,
     snap->entries_valid    = 0;
     snap->entries_expired  = 0;
     snap->entries_updating = 0;
+    snap->entries_unknown  = 0;
 
     ngx_http_cache_pilot_walk_rbtree(
         cache->sh->rbtree.root,
@@ -99,7 +106,8 @@ ngx_http_cache_pilot_snapshot_zone(ngx_http_cache_pilot_stat_zone_t *sz,
         ngx_time(),
         &snap->entries_valid,
         &snap->entries_expired,
-        &snap->entries_updating);
+        &snap->entries_updating,
+        &snap->entries_unknown);
 
     ngx_shmtx_unlock(&cache->shpool->mutex);
 
@@ -322,16 +330,19 @@ ngx_http_cache_pilot_write_json(u_char *p, u_char *last,
                          "\"total\":%ui,"
                          "\"valid\":%ui,"
                          "\"expired\":%ui,"
-                         "\"updating\":%ui"
+                         "\"updating\":%ui,"
+                         "\"unknown\":%ui"
                          "}",
                          &s->name,
                          s->size,
                          s->max_size,
                          s->cold ? "true" : "false",
-                         s->entries_valid + s->entries_expired + s->entries_updating,
+                         s->entries_valid + s->entries_expired + s->entries_updating
+                         + s->entries_unknown,
                          s->entries_valid,
                          s->entries_expired,
-                         s->entries_updating);
+                         s->entries_updating,
+                         s->entries_unknown);
 
         if (s->has_index) {
             p = ngx_slprintf(p, last,
@@ -590,10 +601,12 @@ ngx_http_cache_pilot_write_prometheus(u_char *p, u_char *last,
         p = ngx_slprintf(p, last,
                          "nginx_cache_pilot_zone_entries{zone=\"%V\",state=\"valid\"} %ui\n"
                          "nginx_cache_pilot_zone_entries{zone=\"%V\",state=\"expired\"} %ui\n"
-                         "nginx_cache_pilot_zone_entries{zone=\"%V\",state=\"updating\"} %ui\n",
+                         "nginx_cache_pilot_zone_entries{zone=\"%V\",state=\"updating\"} %ui\n"
+                         "nginx_cache_pilot_zone_entries{zone=\"%V\",state=\"unknown\"} %ui\n",
                          &s->name, s->entries_valid,
                          &s->name, s->entries_expired,
-                         &s->name, s->entries_updating);
+                         &s->name, s->entries_updating,
+                         &s->name, s->entries_unknown);
     }
 
     /* Cache index metrics */
