@@ -1,3 +1,10 @@
+libnginx-mod-http-cache-pilot (2.1.1-1) unstable; urgency=medium
+
+  * Fix cache entry stats that counted every stored response as expired.
+  * Add an unknown count for entries loaded from disk and not yet seen.
+
+ -- WPElevator Packaging Team <hi@wpelevator.com>  Wed, 23 Dec 2026 23:30:00 +0000
+
 libnginx-mod-http-cache-pilot (2.1.0-1) unstable; urgency=high
 
   * Security: purges and index bootstrap no longer follow symbolic links inside
