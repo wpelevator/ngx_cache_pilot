@@ -17,7 +17,7 @@ static ngx_http_cache_index_store_t *ngx_http_cache_index_store_shm_open(
 static ngx_int_t ngx_http_cache_index_store_shm_upsert_file_meta(
     ngx_http_cache_index_store_t *store, ngx_str_t *zone_name,
     ngx_str_t *path, ngx_str_t *cache_key_text, time_t mtime, off_t size,
-    ngx_array_t *tags, ngx_flag_t live, ngx_log_t *log);
+    ngx_array_t *tags, ngx_uint_t mode, ngx_uint_t *seq, ngx_log_t *log);
 static ngx_int_t ngx_http_cache_index_store_shm_delete_file(
     ngx_http_cache_index_store_t *store, ngx_str_t *zone_name,
     ngx_str_t *path, ngx_log_t *log);
@@ -144,7 +144,7 @@ ngx_int_t
 ngx_http_cache_index_store_init_conf(ngx_conf_t *cf,
                                      ngx_http_cache_pilot_main_conf_t *pmcf) {
     ngx_http_cache_index_store_ctx_t  *ctx;
-    ngx_str_t                          zone_name = ngx_string("cache_pilot_index_v2");
+    ngx_str_t                          zone_name = ngx_string("cache_pilot_index_v3");
 
     if (pmcf == NULL) {
         return NGX_OK;
@@ -166,6 +166,89 @@ ngx_http_cache_index_store_init_conf(ngx_conf_t *cf,
     pmcf->index_zone->data = ctx;
 
     return NGX_OK;
+}
+
+/*
+ * The index outlives a reload.  What it holds for a cache zone stands only
+ * while that zone is indexed with the same tag headers; otherwise it is read
+ * from the files again.
+ */
+void
+ngx_http_cache_index_store_configure(ngx_http_cache_pilot_main_conf_t *pmcf,
+                                     ngx_log_t *log) {
+    ngx_http_cache_index_store_ctx_t  *ctx;
+    ngx_http_cache_index_shm_zone_t   *zone;
+    ngx_http_cache_index_shm_file_t   *file;
+    ngx_http_cache_index_zone_t       *wanted;
+    ngx_queue_t                       *q, *f;
+    ngx_str_t                         *header;
+    uint32_t                           fingerprint;
+    ngx_uint_t                         i, j, k;
+
+    if (!ngx_http_cache_index_store_configured(pmcf) || pmcf->zones == NULL) {
+        return;
+    }
+
+    ctx = pmcf->index_zone->data;
+    wanted = pmcf->zones->elts;
+
+    ngx_shmtx_lock(&ctx->shpool->mutex);
+
+    for (i = 0; i < pmcf->zones->nelts; i++) {
+        (void) ngx_http_cache_index_store_shm_get_zone_locked(ctx,
+                &wanted[i].zone_name, 1);
+    }
+
+    for (q = ngx_queue_head(&ctx->sh->zones);
+            q != ngx_queue_sentinel(&ctx->sh->zones);
+            q = ngx_queue_next(q)) {
+        zone = ngx_queue_data(q, ngx_http_cache_index_shm_zone_t, queue);
+        fingerprint = 0;
+
+        for (i = 0; i < pmcf->zones->nelts; i++) {
+            if (wanted[i].zone_name.len != zone->name_len
+                    || ngx_strncmp(wanted[i].zone_name.data, zone->name,
+                                   zone->name_len) != 0) {
+                continue;
+            }
+
+            ngx_crc32_init(fingerprint);
+            header = wanted[i].headers->elts;
+            for (j = 0; j < wanted[i].headers->nelts; j++) {
+                for (k = 0; k < header[j].len; k++) {
+                    u_char  c = ngx_tolower(header[j].data[k]);
+
+                    ngx_crc32_update(&fingerprint, &c, 1);
+                }
+                ngx_crc32_update(&fingerprint, (u_char *) ",", 1);
+            }
+            ngx_crc32_final(fingerprint);
+            break;
+        }
+
+        if (zone->fingerprint == fingerprint) {
+            continue;
+        }
+
+        if (zone->bootstrap_complete) {
+            ngx_log_error(NGX_LOG_NOTICE, log, 0,
+                          "cache_tag indexing changed, rebuilding the index");
+        }
+
+        zone->fingerprint = fingerprint;
+        zone->bootstrap_complete = 0;
+        zone->incomplete = 0;
+
+        for (f = ngx_queue_head(&zone->files);
+                f != ngx_queue_sentinel(&zone->files);
+                f = ngx_queue_next(f)) {
+            file = ngx_queue_data(f, ngx_http_cache_index_shm_file_t, queue);
+            file->live = 0;
+            file->pending = 0;
+        }
+    }
+
+    ngx_shmtx_unlock(&ctx->shpool->mutex);
 }
 
 ngx_flag_t
@@ -196,10 +279,10 @@ ngx_http_cache_index_store_open_reader(ngx_http_cache_pilot_main_conf_t *pmcf,
 ngx_int_t
 ngx_http_cache_index_store_upsert_file_meta(ngx_http_cache_index_store_t *store,
         ngx_str_t *zone_name, ngx_str_t *path, ngx_str_t *cache_key_text,
-        time_t mtime, off_t size, ngx_array_t *tags, ngx_flag_t live,
+        time_t mtime, off_t size, ngx_array_t *tags, ngx_uint_t mode, ngx_uint_t *seq,
         ngx_log_t *log) {
     return ngx_http_cache_index_store_shm_upsert_file_meta(store, zone_name, path,
-            cache_key_text, mtime, size, tags, live, log);
+            cache_key_text, mtime, size, tags, mode, seq, log);
 }
 
 ngx_int_t
@@ -304,7 +387,8 @@ ngx_http_cache_index_store_process_file(ngx_http_cache_index_store_t *store,
                        headers != NULL ? headers->nelts : 0);
 
         rc = ngx_http_cache_index_store_upsert_file_meta(store, zone_name, path,
-                &cache_key_text, mtime, size, NULL, 0, log);
+                &cache_key_text, mtime, size, NULL,
+                NGX_HTTP_CACHE_INDEX_SCAN, NULL, log);
         ngx_destroy_pool(pool);
         return rc;
     }
@@ -327,7 +411,8 @@ ngx_http_cache_index_store_process_file(ngx_http_cache_index_store_t *store,
                    headers != NULL ? headers->nelts : 0);
 
     rc = ngx_http_cache_index_store_upsert_file_meta(store, zone_name, path,
-            &cache_key_text, mtime, size, tags, 0, log);
+            &cache_key_text, mtime, size, tags,
+            NGX_HTTP_CACHE_INDEX_SCAN, NULL, log);
     ngx_destroy_pool(pool);
 
     return rc;
@@ -414,6 +499,8 @@ ngx_http_cache_index_store_init_zone(ngx_shm_zone_t *shm_zone, void *data) {
     }
 
     ctx->shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
+    /* A full zone is reported once, not on every allocation. */
+    ctx->shpool->log_nomem = 0;
     if (shm_zone->shm.exists) {
         ctx->sh = ctx->shpool->data;
         return NGX_OK;
@@ -984,10 +1071,47 @@ ngx_http_cache_index_store_shm_free_empty_tag_entry_locked(
     ngx_slab_free_locked(ctx->shpool, entry);
 }
 
+/* Add the tags of an entry that are not in the list yet. */
+static ngx_int_t
+ngx_http_cache_index_store_shm_copy_tags(ngx_http_cache_index_shm_file_t *file,
+        ngx_array_t *tags) {
+    ngx_queue_t                            *q;
+    ngx_http_cache_index_shm_tag_member_t  *member;
+    ngx_http_cache_index_shm_tag_entry_t   *entry;
+
+    for (q = ngx_queue_head(&file->tag_members);
+            q != ngx_queue_sentinel(&file->tag_members);
+            q = ngx_queue_next(q)) {
+        member = ngx_queue_data(q, ngx_http_cache_index_shm_tag_member_t,
+                                file_queue);
+        entry = member->tag_entry;
+
+        if (ngx_http_cache_index_push_unique(tags->pool, tags, entry->tag,
+                                             entry->tag_len) != NGX_OK) {
+            return NGX_ERROR;
+        }
+    }
+
+    return NGX_OK;
+}
+
+static void
+ngx_http_cache_index_store_shm_set_incomplete(
+    ngx_http_cache_index_shm_zone_t *zone, ngx_log_t *log) {
+    if (!zone->incomplete) {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "cache_tag index zone is full, purges for this cache "
+                      "zone read the cache files; raise "
+                      "cache_pilot_index_zone_size");
+    }
+
+    zone->incomplete = 1;
+}
+
 static ngx_int_t
 ngx_http_cache_index_store_shm_upsert_file_meta(ngx_http_cache_index_store_t *store,
         ngx_str_t *zone_name, ngx_str_t *path, ngx_str_t *cache_key_text,
-        time_t mtime, off_t size, ngx_array_t *tags, ngx_flag_t live,
+        time_t mtime, off_t size, ngx_array_t *tags, ngx_uint_t mode, ngx_uint_t *seq,
         ngx_log_t *log) {
     ngx_http_cache_index_store_ctx_t  *ctx;
     ngx_http_cache_index_shm_zone_t   *zone;
@@ -996,8 +1120,8 @@ ngx_http_cache_index_store_shm_upsert_file_meta(ngx_http_cache_index_store_t *st
     ngx_uint_t                         i;
     size_t                             alloc_size, tag_bytes, copied;
     u_char                            *p;
-
-    (void) log;
+    ngx_flag_t                         pending, live, merge;
+    ngx_uint_t                         old_seq;
 
     ctx = store->ctx;
     ngx_shmtx_lock(&ctx->shpool->mutex);
@@ -1008,12 +1132,40 @@ ngx_http_cache_index_store_shm_upsert_file_meta(ngx_http_cache_index_store_t *st
         return NGX_ERROR;
     }
 
+    pending = mode == NGX_HTTP_CACHE_INDEX_PENDING;
+    live = mode != NGX_HTTP_CACHE_INDEX_SCAN;
+    old_seq = 0;
+
     file = ngx_http_cache_index_store_shm_lookup_file(zone, path);
     if (file != NULL) {
         /* The scan may have read the file before a request replaced it. */
-        if (!live && file->live) {
+        if (mode == NGX_HTTP_CACHE_INDEX_SCAN && file->live && !file->pending) {
             ngx_shmtx_unlock(&ctx->shpool->mutex);
             return NGX_OK;
+        }
+
+        /*
+         * Keep the old tags as well while it is unknown which response the
+         * file holds: a request is still storing it, or another one has
+         * written the entry since this one announced itself.
+         */
+        merge = pending
+                || (mode == NGX_HTTP_CACHE_INDEX_SCAN && file->pending)
+                || (mode == NGX_HTTP_CACHE_INDEX_STORED && seq != NULL
+                    && *seq != 0 && file->seq != *seq);
+
+        if (mode == NGX_HTTP_CACHE_INDEX_SCAN) {
+            pending = file->pending;
+            live = file->live;
+        }
+
+        old_seq = file->seq;
+
+        if (merge && tags != NULL
+                && ngx_http_cache_index_store_shm_copy_tags(file, tags)
+                != NGX_OK) {
+            ngx_shmtx_unlock(&ctx->shpool->mutex);
+            return NGX_ERROR;
         }
 
         ngx_http_cache_index_store_shm_remove_file_locked(ctx, zone, file);
@@ -1034,13 +1186,18 @@ ngx_http_cache_index_store_shm_upsert_file_meta(ngx_http_cache_index_store_t *st
 
     file = ngx_http_cache_index_store_shm_alloc_locked(ctx, alloc_size);
     if (file == NULL) {
-        zone->incomplete = 1;
+        ngx_http_cache_index_store_shm_set_incomplete(zone, log);
         ngx_shmtx_unlock(&ctx->shpool->mutex);
         return NGX_ERROR;
     }
 
     ngx_memzero(file, sizeof(ngx_http_cache_index_shm_file_t));
     file->live = live;
+    file->pending = pending;
+    file->seq = mode == NGX_HTTP_CACHE_INDEX_SCAN ? old_seq : ++ctx->sh->seq;
+    if (mode == NGX_HTTP_CACHE_INDEX_PENDING && seq != NULL) {
+        *seq = file->seq;
+    }
     file->mtime = mtime;
     file->size = size;
     file->path_len = path->len;
@@ -1074,7 +1231,7 @@ ngx_http_cache_index_store_shm_upsert_file_meta(ngx_http_cache_index_store_t *st
     if (ngx_http_cache_index_store_shm_link_exact_key_locked(ctx, zone, file)
             != NGX_OK) {
         ngx_http_cache_index_store_shm_remove_file_locked(ctx, zone, file);
-        zone->incomplete = 1;
+        ngx_http_cache_index_store_shm_set_incomplete(zone, log);
         ngx_shmtx_unlock(&ctx->shpool->mutex);
         return NGX_ERROR;
     }
@@ -1082,81 +1239,12 @@ ngx_http_cache_index_store_shm_upsert_file_meta(ngx_http_cache_index_store_t *st
     if (ngx_http_cache_index_store_shm_link_tags_locked(ctx, zone, file, tags)
             != NGX_OK) {
         ngx_http_cache_index_store_shm_remove_file_locked(ctx, zone, file);
-        zone->incomplete = 1;
+        ngx_http_cache_index_store_shm_set_incomplete(zone, log);
         ngx_shmtx_unlock(&ctx->shpool->mutex);
         return NGX_ERROR;
     }
 
     ngx_http_cache_index_store_shm_touch_zone_locked(zone);
-
-    ngx_shmtx_unlock(&ctx->shpool->mutex);
-
-    return NGX_OK;
-}
-
-/*
- * Drop entries whose cache file has gone, a batch per call.  The entries are
- * rotated to the back of the queue, which is the position of the sweep.  The
- * file is checked under the lock: a request indexes a file after renaming it
- * into place, so a missing one cannot be about to be indexed.
- */
-void
-ngx_http_cache_index_store_sweep(ngx_http_cache_index_store_t *store,
-                                 ngx_str_t *zone_name, ngx_uint_t limit) {
-    ngx_http_cache_index_store_ctx_t  *ctx;
-    ngx_http_cache_index_shm_zone_t   *zone;
-    ngx_http_cache_index_shm_file_t   *file;
-    ngx_queue_t                       *q;
-    struct stat                        sb;
-    ngx_uint_t                         i;
-
-    ctx = store->ctx;
-    ngx_shmtx_lock(&ctx->shpool->mutex);
-
-    zone = ngx_http_cache_index_store_shm_lookup_zone(ctx->sh, zone_name);
-    if (zone != NULL) {
-        limit = ngx_min(limit, zone->entries);
-
-        for (i = 0; i < limit; i++) {
-            q = ngx_queue_head(&zone->files);
-            ngx_queue_remove(q);
-            ngx_queue_insert_tail(&zone->files, q);
-
-            file = ngx_queue_data(q, ngx_http_cache_index_shm_file_t, queue);
-
-            if (stat((const char *)
-                     ngx_http_cache_index_store_shm_file_path(file), &sb) == -1
-                    && ngx_errno == NGX_ENOENT) {
-                ngx_http_cache_index_store_shm_remove_file_locked(ctx, zone,
-                        file);
-            }
-        }
-    }
-
-    ngx_shmtx_unlock(&ctx->shpool->mutex);
-}
-
-static ngx_int_t
-ngx_http_cache_index_store_shm_delete_file(ngx_http_cache_index_store_t *store,
-        ngx_str_t *zone_name, ngx_str_t *path,
-        ngx_log_t *log) {
-    ngx_http_cache_index_store_ctx_t  *ctx;
-    ngx_http_cache_index_shm_zone_t   *zone;
-    ngx_http_cache_index_shm_file_t   *file;
-
-    (void) log;
-
-    ctx = store->ctx;
-    ngx_shmtx_lock(&ctx->shpool->mutex);
-
-    zone = ngx_http_cache_index_store_shm_lookup_zone(ctx->sh, zone_name);
-    if (zone != NULL) {
-        file = ngx_http_cache_index_store_shm_lookup_file(zone, path);
-        if (file != NULL) {
-            ngx_http_cache_index_store_shm_remove_file_locked(ctx, zone, file);
-            ngx_http_cache_index_store_shm_touch_zone_locked(zone);
-        }
-    }
 
     ngx_shmtx_unlock(&ctx->shpool->mutex);
 
@@ -1185,6 +1273,120 @@ ngx_http_cache_index_store_shm_push_path(ngx_pool_t *pool, ngx_array_t *paths,
 
     return NGX_OK;
 }
+
+/*
+ * Drop entries whose cache file has gone, a batch per call.  The entries are
+ * rotated to the back of the queue, which is the position of the sweep.  The
+ * files are checked without the lock, so a slow disk does not stall other
+ * workers, and a missing one is checked again under it: a request indexes a
+ * file after renaming it into place.
+ */
+void
+ngx_http_cache_index_store_sweep(ngx_http_cache_index_store_t *store,
+                                 ngx_str_t *zone_name, ngx_uint_t batch) {
+    ngx_http_cache_index_store_ctx_t  *ctx;
+    ngx_http_cache_index_shm_zone_t   *zone;
+    ngx_http_cache_index_shm_file_t   *file;
+    ngx_pool_t                        *pool;
+    ngx_array_t                       *paths;
+    ngx_queue_t                       *q;
+    ngx_str_t                         *path;
+    struct stat                        sb;
+    ngx_uint_t                         i, limit;
+
+    pool = ngx_create_pool(4096, ngx_cycle->log);
+    if (pool == NULL) {
+        return;
+    }
+
+    paths = ngx_array_create(pool, batch, sizeof(ngx_str_t));
+    if (paths == NULL) {
+        ngx_destroy_pool(pool);
+        return;
+    }
+
+    ctx = store->ctx;
+    ngx_shmtx_lock(&ctx->shpool->mutex);
+
+    zone = ngx_http_cache_index_store_shm_lookup_zone(ctx->sh, zone_name);
+    if (zone != NULL) {
+        /* A full pass takes ten minutes at most, within reason. */
+        limit = ngx_max(batch, zone->entries / 600);
+        limit = ngx_min(limit, ngx_min(20 * batch, zone->entries));
+
+        for (i = 0; i < limit; i++) {
+            q = ngx_queue_head(&zone->files);
+            ngx_queue_remove(q);
+            ngx_queue_insert_tail(&zone->files, q);
+
+            file = ngx_queue_data(q, ngx_http_cache_index_shm_file_t, queue);
+
+            /* A download that has not arrived after an hour never will. */
+            if (file->pending && ngx_time() - file->mtime < 3600) {
+                continue;
+            }
+
+            if (ngx_http_cache_index_store_shm_push_path(pool, paths, file)
+                    != NGX_OK) {
+                break;
+            }
+        }
+    }
+
+    ngx_shmtx_unlock(&ctx->shpool->mutex);
+
+    path = paths->elts;
+    for (i = 0; i < paths->nelts; i++) {
+        if (stat((const char *) path[i].data, &sb) != -1
+                || ngx_errno != NGX_ENOENT) {
+            continue;
+        }
+
+        ngx_shmtx_lock(&ctx->shpool->mutex);
+
+        zone = ngx_http_cache_index_store_shm_lookup_zone(ctx->sh, zone_name);
+        file = zone == NULL ? NULL
+               : ngx_http_cache_index_store_shm_lookup_file(zone, &path[i]);
+
+        if (file != NULL
+                && stat((const char *) path[i].data, &sb) == -1
+                && ngx_errno == NGX_ENOENT) {
+            ngx_http_cache_index_store_shm_remove_file_locked(ctx, zone, file);
+        }
+
+        ngx_shmtx_unlock(&ctx->shpool->mutex);
+    }
+
+    ngx_destroy_pool(pool);
+}
+
+static ngx_int_t
+ngx_http_cache_index_store_shm_delete_file(ngx_http_cache_index_store_t *store,
+        ngx_str_t *zone_name, ngx_str_t *path,
+        ngx_log_t *log) {
+    ngx_http_cache_index_store_ctx_t  *ctx;
+    ngx_http_cache_index_shm_zone_t   *zone;
+    ngx_http_cache_index_shm_file_t   *file;
+
+    (void) log;
+
+    ctx = store->ctx;
+    ngx_shmtx_lock(&ctx->shpool->mutex);
+
+    zone = ngx_http_cache_index_store_shm_lookup_zone(ctx->sh, zone_name);
+    if (zone != NULL) {
+        file = ngx_http_cache_index_store_shm_lookup_file(zone, path);
+        if (file != NULL && !file->pending) {
+            ngx_http_cache_index_store_shm_remove_file_locked(ctx, zone, file);
+            ngx_http_cache_index_store_shm_touch_zone_locked(zone);
+        }
+    }
+
+    ngx_shmtx_unlock(&ctx->shpool->mutex);
+
+    return NGX_OK;
+}
+
 
 static int ngx_libc_cdecl
 ngx_http_cache_index_store_path_order(const void *one, const void *two) {
@@ -1736,7 +1938,13 @@ ngx_http_cache_index_parse_file(ngx_pool_t *pool, int dirfd,
     file.log = log;
     file.fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (file.fd == NGX_INVALID_FILE) {
-        return NGX_DECLINED;
+        if (ngx_errno == NGX_ENOENT || ngx_errno == NGX_ELOOP) {
+            return NGX_DECLINED;
+        }
+
+        ngx_log_error(NGX_LOG_CRIT, log, ngx_errno,
+                      ngx_open_file_n " \"%V\" failed", path);
+        return NGX_ABORT;
     }
 
     if (fstat(file.fd, &fi) == -1 || fi.st_size <= 0) {
@@ -1788,6 +1996,33 @@ ngx_http_cache_index_parse_file(ngx_pool_t *pool, int dirfd,
     cache_key_text->data[cache_key_text->len] = '\0';
 
     headers_end = ngx_min((size_t) ch->body_start, (size_t) n);
+
+    /*
+     * A FastCGI cache file holds the response as records.  Join the content of
+     * the stdout ones in place, so headers read as they do elsewhere.
+     */
+    if ((size_t) ch->header_start + 8 <= headers_end
+            && buf[ch->header_start] == 1 && buf[ch->header_start + 1] == 6) {
+        size_t  from, to, length, padding;
+
+        for (from = to = ch->header_start;
+                from + 8 <= headers_end && buf[from] == 1;
+                from += length + padding) {
+            length = (buf[from + 4] << 8) + buf[from + 5];
+            padding = buf[from + 6];
+
+            if (buf[from + 1] == 6) {
+                size_t  take = ngx_min(length, headers_end - from - 8);
+
+                ngx_memmove(buf + to, buf + from + 8, take);
+                to += take;
+            }
+
+            from += 8;
+        }
+
+        headers_end = to;
+    }
 
     for (i = ch->header_start; i < headers_end; i++) {
         if (i != ch->header_start && buf[i - 1] != '\n') {

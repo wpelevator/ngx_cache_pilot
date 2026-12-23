@@ -1,3 +1,18 @@
+libnginx-mod-http-cache-pilot (2.1.0-1) unstable; urgency=high
+
+  * Security: purges and index bootstrap no longer follow symbolic links inside
+    the cache directory (CVE-2026-108981).
+  * Upgrade: restart nginx after installing. Locations are indexed
+    automatically only when cache_pilot_index_zone_size is set, and a tag purge
+    that cannot be honoured is declined instead of purging something else.
+  * Build the index in one worker, rebuild it when tag headers change, and drop
+    entries for files that are gone.
+  * Run large purges in batches; read cache files when the index is incomplete.
+  * Add optional Cache-Groups support and index statistics.
+  * Fix tag purges that could miss stored responses, and report failed deletes.
+
+ -- WPElevator Packaging Team <hi@wpelevator.com>  Wed, 23 Dec 2026 12:00:00 +0000
+
 libnginx-mod-http-cache-pilot (2.0.0-1) unstable; urgency=medium
 
   * Make known purge misses idempotent, returning success with zero purged counters instead of a precondition failure.

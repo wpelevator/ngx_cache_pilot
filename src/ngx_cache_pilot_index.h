@@ -94,6 +94,9 @@ typedef struct {
     ngx_uint_t                    purge_path;
     ngx_uint_t                    decline_reason;
     ngx_flag_t                    error_cleared;
+    /* indexing of the response being stored */
+    ngx_uint_t                    index_seq;
+    ngx_flag_t                    index_done;
     ngx_uint_t                    purged_exact_hard;
     ngx_uint_t                    purged_exact_soft;
     ngx_uint_t                    purged_wildcard_hard;
@@ -130,6 +133,7 @@ typedef struct {
 
 typedef struct {
     size_t                                 index_shm_size;
+    ngx_flag_t                    index_by_default;
     ngx_shm_zone_t                        *index_zone;
     ngx_array_t                           *zones;
     /* Metrics shared-memory zone and pointer (set in init_process) */
@@ -166,6 +170,11 @@ typedef struct {
 #define NGX_HTTP_CACHE_TAG_MAX_TOKENS_PER_SCAN  1000
 
 /* Files handled per event loop iteration by scans and purges. */
+/* Who is writing an index entry. */
+#define NGX_HTTP_CACHE_INDEX_SCAN    0    /* bootstrap, from the file */
+#define NGX_HTTP_CACHE_INDEX_PENDING 1    /* a request, before storing */
+#define NGX_HTTP_CACHE_INDEX_STORED  2    /* a request, after storing */
+
 #define NGX_HTTP_CACHE_PILOT_BATCH              100
 
 typedef struct {
@@ -234,6 +243,8 @@ ngx_int_t ngx_http_cache_pilot_purge_scanned_tags(ngx_http_request_t *r,
         ngx_array_t *tags, ngx_flag_t soft);
 
 #if (NGX_LINUX)
+void ngx_http_cache_index_store_configure(ngx_http_cache_pilot_main_conf_t *pmcf,
+        ngx_log_t *log);
 ngx_int_t ngx_http_cache_index_store_init_conf(
     ngx_conf_t *cf, ngx_http_cache_pilot_main_conf_t *pmcf);
 ngx_http_cache_index_store_t *ngx_http_cache_index_store_open_writer(
@@ -243,7 +254,8 @@ ngx_http_cache_index_store_t *ngx_http_cache_index_store_open_reader(
 ngx_int_t ngx_http_cache_index_store_upsert_file_meta(
     ngx_http_cache_index_store_t *store, ngx_str_t *zone_name, ngx_str_t *path,
     ngx_str_t *cache_key_text, time_t mtime, off_t size, ngx_array_t *tags,
-    ngx_flag_t live, ngx_log_t *log);
+    ngx_uint_t mode,
+    ngx_uint_t *seq, ngx_log_t *log);
 ngx_int_t ngx_http_cache_index_store_collect_paths_by_exact_key(
     ngx_http_cache_index_store_t *store, ngx_pool_t *pool, ngx_str_t *zone_name,
     ngx_str_t *key_text, ngx_array_t **paths, ngx_log_t *log);

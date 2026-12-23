@@ -17,7 +17,7 @@ use POSIX qw(WNOHANG);
 use Test::More;
 
 our @EXPORT = qw($nginx $root slurp spew listener free_port wait_until
-    start_nginx stop_nginx req cache_status prime cache_files);
+    start_nginx stop_nginx reload_nginx req cache_status prime cache_files);
 
 our $nginx = $ENV{TEST_NGINX_BINARY} || 'nginx';
 our $root  = tempdir('cache-pilot-XXXXXX', TMPDIR => 1, CLEANUP => 1);
@@ -51,9 +51,15 @@ sub listener {
         ReuseAddr => 1);
 }
 
+# The port is closed again, so the system may offer it a second time.
+my %handed_out;
+
 sub free_port {
-    my $socket = listener(0) or die "no free port: $!";
-    return $socket->sockport;
+    while (1) {
+        my $socket = listener(0) or die "no free port: $!";
+        my $port   = $socket->sockport;
+        return $port unless $handed_out{$port}++;
+    }
 }
 
 # Polls for a condition. The limit only stops a broken build from hanging.
@@ -66,17 +72,18 @@ sub wait_until {
     return 0;
 }
 
-# Returns false when nginx exits instead of listening.
-sub start_nginx {
-    my ($name, $port, $http_block, %opt) = @_;
+# Workers of a master process run as root, or as nginx's default unprivileged
+# user with "unprivileged".
+sub write_conf {
+    my ($name, $http_block, %opt) = @_;
     my $dir    = "$root/$name";
     my $master = $opt{master} ? 'on' : 'off';
     my $level  = $opt{level} || 'notice';
     my $workers = $opt{workers} || 1;
-    my $user   = $opt{master} && $> == 0 ? 'user root;' : '';
+    my $user   = $opt{master} && $> == 0 && !$opt{unprivileged}
+                 ? 'user root;' : '';
 
     make_path("$dir/logs", "$dir/tmp");
-    unlink "$dir/logs/error.log";
     spew("$dir/nginx.conf", <<"CONF");
 $user
 daemon off;
@@ -96,6 +103,15 @@ http {
 $http_block
 }
 CONF
+    return $dir;
+}
+
+# Returns false when nginx exits instead of listening.
+sub start_nginx {
+    my ($name, $port, $http_block, %opt) = @_;
+
+    unlink "$root/$name/logs/error.log";
+    my $dir = write_conf($name, $http_block, %opt);
 
     my $pid = fork() // die "fork: $!";
     if (!$pid) {
@@ -112,6 +128,20 @@ CONF
 
     delete $running{$name} if $exited;
     return !$exited;
+}
+
+# Reload a master process, returning once the old workers have gone.
+sub reload_nginx {
+    my ($name, $http_block, %opt) = @_;
+    my $log  = "$root/$name/logs/error.log";
+    my $gone = () = slurp($log) =~ /worker process \d+ exited/g;
+
+    write_conf($name, $http_block, master => 1, %opt);
+    kill 'HUP', $running{$name};
+    return wait_until(sub {
+        my $now = () = slurp($log) =~ /worker process \d+ exited/g;
+        return $now > $gone;
+    });
 }
 
 sub stop_nginx {

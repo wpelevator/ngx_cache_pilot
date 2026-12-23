@@ -31,7 +31,7 @@ my $conf = <<"CONF";
             add_header X-Padding-2 "${\ ('q' x 3000)}";
             return 200 "ok";
         }
-        location / { add_header Cache-Tag group; return 200 "ok"; }
+        location / { add_header Cache-Tag group; add_header X-Tag other; return 200 "ok"; }
     }
 
     server {
@@ -164,6 +164,59 @@ subtest 'one worker builds the index, without waiting for the cache loader' => s
     is(scalar cache_files("$root/indexed"), 1, 'only the untagged entry is left');
     stop_nginx('main');
     unlike(slurp("$root/main/logs/error.log"), qr/exited on signal/, 'no crashed process');
+};
+
+subtest 'a tag header that cannot be honoured never widens the purge' => sub {
+    start_nginx('main', $port, $conf) or BAIL_OUT('nginx does not restart');
+    prime("$main/plain/keep");
+    for my $uri ('/plain-all', '/plain/keep') {
+        my $res = req('PURGE', "$main$uri", 'Cache-Tag' => 'nothing');
+        is($res->{status}, 412, "$uri: declined");
+        is(cache_status("$main/plain/keep"), 'HIT', "$uri: nothing purged");
+    }
+    stop_nginx('main');
+};
+
+subtest 'changed tag headers are indexed after a reload' => sub {
+    (my $custom = $conf) =~ s/cache_pilot_index_zone_size 16m;/$&\n    cache_pilot_tag_headers X-Tag;/;
+    start_nginx('main', $port, $conf, master => 1) or BAIL_OUT('nginx does not start');
+    req('PURGE', "$main/*");
+    prime("$main/big-header/r");
+    prime("$main/r");
+    ok(wait_until(sub { index_stat('state') eq 'ready' }), 'index ready');
+
+    ok(reload_nginx('main', $custom), 'reloaded');
+    ok(wait_until(sub { index_stat('state') eq 'ready' }), 'index ready again');
+    my $res = req('PURGE', "$main/zz", 'X-Tag' => 'other');
+    like($res->{content}, qr/"tag": \{"hard": 1\b/, 'entries are found by the new header');
+    stop_nginx('main');
+};
+
+subtest 'a purge that cannot delete a file is not reported as done' => sub {
+    plan skip_all => 'needs root to start an unprivileged worker' if $> != 0;
+    my $files = "$root/failed";
+    my $block = <<"CONF";
+    proxy_cache_path $files keys_zone=failed:1m;
+    server {
+        listen $port;
+        proxy_cache failed;
+        proxy_cache_valid 200 10m;
+        proxy_cache_key \$uri;
+        add_header X-Cache \$upstream_cache_status;
+        location / { proxy_pass http://127.0.0.1:$origin; proxy_cache_purge \$pm; }
+        location = /all { proxy_pass http://127.0.0.1:$origin; proxy_cache_purge \$pm purge_all; }
+    }
+    server { listen $origin; location / { return 200 "ok"; } }
+CONF
+    start_nginx('failed', $port, $block, master => 1, unprivileged => 1)
+        or BAIL_OUT('nginx does not start');
+    prime("$main/stuck");
+    chmod 0555, $files;
+    for my $uri ('/all', '/stu*') {
+        is(req('PURGE', "$main$uri")->{status}, 500, "$uri: reported as failed");
+    }
+    chmod 0755, $files;
+    stop_nginx('failed');
 };
 
 done_testing();

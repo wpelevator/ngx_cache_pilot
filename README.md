@@ -6,7 +6,7 @@
 
 `ngx_cache_pilot` is an nginx module that purges cached pages from [`fastcgi_cache`](https://nginx.org/en/docs/http/ngx_http_fastcgi_module.html), [`proxy_cache`](https://nginx.org/en/docs/http/ngx_http_proxy_module.html), [`scgi_cache`](https://nginx.org/en/docs/http/ngx_http_scgi_module.html), and [`uwsgi_cache`](https://nginx.org/en/docs/http/ngx_http_uwsgi_module.html). It is a fork of [`ngx_cache_purge`](https://github.com/nginx-modules/ngx_cache_purge).
 
-It works at two points in a cached response's life. When nginx stores a response, the module reads the tag headers your upstream sent (`Cache-Tag`, `Surrogate-Key` or `Cache-Groups`) and indexes the cache file under those tags and under its cache key. When a `PURGE` arrives, that index lets you purge by:
+It works at two points in a cached response's life. When nginx stores a response, the module reads the tag headers your upstream sent (`Cache-Tag` or `Surrogate-Key`) and indexes the cache file under those tags and under its cache key. When a `PURGE` arrives, that index lets you purge by:
 
 - **exact cache key**: the page you just published, including every `Vary` variant of it
 - **wildcard key**: everything under `/articles/2026/*`
@@ -255,7 +255,7 @@ The asterisk must be the last character of the key, which means `$uri` must be l
 
 Purge walks never follow symbolic links below the cache path, and only touch files named like nginx cache files. A symlinked cache path itself works, but cache subdirectories that are symlinks are skipped.
 
-When key-index data is ready for the zone, wildcard purges match against in-memory key metadata and avoid a filesystem walk. That is still a linear scan over the zone's indexed files rather than a prefix tree. Until the index is complete, wildcard purges walk the cache tree on disk. Index matching is case-sensitive, while the disk walk is not.
+When key-index data is ready for the zone, wildcard purges match against in-memory key metadata and avoid a filesystem walk. The index keeps keys in order, so only the matching range is read. Until the index is complete, wildcard purges walk the cache tree on disk. Both ignore case.
 
 ### Cache tags
 
@@ -267,11 +267,13 @@ A `PURGE` request to a tag-enabled location that carries no tag headers falls ba
 
 Tags are case-sensitive. They are read from the upstream response, including headers hidden from clients with `proxy_hide_header`, and from headers nginx adds. Cache files hold the upstream headers only, so tags that nginx adds (`add_header`) are not seen when the index is rebuilt after a restart, or while a tag purge reads the files because the index is incomplete. Send tags that must always be purgeable from the upstream.
 
-A `PURGE` that carries a tag header with no usable tag, such as an unquoted `Cache-Groups` value, is declined with `412`. It is never treated as another kind of purge.
+A `PURGE` that carries a tag header with no usable tag, such as an unquoted `Cache-Groups` value, is declined with `412`. It is never treated as another kind of purge. The same applies to `Surrogate-Key`, `Cache-Tag` or `Cache-Groups` sent to a location with `cache_pilot_index off`, or that is not among its `cache_pilot_tag_headers`.
+
+A purge that fails to delete or expire a matching file, for lack of permission for example, answers `500`.
 
 While the index for the zone is incomplete (still being built, or out of memory), tag purges read the tags from every cache file instead. That is slower and the response reports `filesystem-fallback`. Index-maintenance failures are logged and do not turn an otherwise successful purge into a `500`.
 
-`Cache-Groups` ([RFC 9875](https://www.rfc-editor.org/rfc/rfc9875.html)) is read as the RFC defines it, a list of quoted strings: `Cache-Groups: "article-42", "front page"`. Purge a group with the same syntax, `curl -X PURGE -H 'Cache-Groups: "article-42"' …`. Groups are matched like tags, across the whole cache zone rather than per origin, and the `Cache-Group-Invalidation` response header is not acted on.
+`Cache-Groups` ([RFC 9875](https://www.rfc-editor.org/rfc/rfc9875.html)) can be added to `cache_pilot_tag_headers`: `cache_pilot_tag_headers Surrogate-Key Cache-Tag Cache-Groups;`. It is not a default because groups are matched across the whole cache zone, while the RFC scopes them to one origin. It is read as the RFC defines it, a list of quoted strings: `Cache-Groups: "article-42", "front page"`. Purge a group with the same syntax, `curl -X PURGE -H 'Cache-Groups: "article-42"' …`. Groups are matched like tags, and the `Cache-Group-Invalidation` response header is not acted on.
 
 **Who can purge what.** A tag or group purge covers the whole cache zone the purge location uses, whatever the URL or virtual host of the entries. Anyone allowed to purge through one location can purge tags of every site sharing that zone. Give sites that must not affect each other separate zones.
 
@@ -381,7 +383,7 @@ Usage scales with the number of indexed files, the number of distinct cache keys
 ### `cache_pilot_index`
 
 - **syntax**: `cache_pilot_index on|off`
-- **default**: `on` when `cache_pilot_index_zone_size` is configured and the location uses an upstream cache, otherwise `off`
+- **default**: `on` for a purge-enabled location that uses an upstream cache when `cache_pilot_index_zone_size` is set, otherwise `off`. `cache_pilot_index on;` without the size uses a 32m zone.
 - **context**: `http`, `server`, `location`
 
 Index the cache used by this purge-enabled location, which enables tag purges, exact-key fanout, and index-assisted wildcard purges.
@@ -391,7 +393,7 @@ Index the cache used by this purge-enabled location, which enables tag purges, e
 ### `cache_pilot_tag_headers`
 
 - **syntax**: `cache_pilot_tag_headers <header> [header ...]`
-- **default**: `Surrogate-Key Cache-Tag Cache-Groups`
+- **default**: `Surrogate-Key Cache-Tag`
 - **context**: `http`, `server`, `location`
 
 Headers used both to extract tags from cached responses and to match tags on purge requests. Every location sharing a cache zone must configure the same list.
@@ -502,10 +504,13 @@ Rebuild time is roughly linear in the number of cache files and the cost of read
 ## Known issues
 
 - Exact-key fanout across `Vary` variants depends on the index. Without it (indexing off, not on Linux, or still bootstrapping) an exact-key purge targets the file selected by the purge request's own headers, plus any variants already indexed, and does not fall back to a full cache scan.
-- If the index zone runs out of memory, the affected cache zone is marked incomplete: tag and wildcard purges read the cache files. nginx keeps running. Raising `cache_pilot_index_zone_size` (or restarting nginx) creates a fresh index.
+- If the index zone runs out of memory, the affected cache zone is marked incomplete: tag and wildcard purges read the cache files. nginx keeps running. Each indexed file takes about 450 bytes or more, so the default 32m holds in the order of 70,000 files with short keys and one tag each. Raise `cache_pilot_index_zone_size` for larger caches. A reload does not clear the incomplete state unless the size or the tag headers change.
 - A response that is being fetched from the upstream while you purge it is stored afterwards, so it survives the purge. Purge again if the upstream was still serving the old content.
 - Soft purge does not enforce `proxy_cache_lock` or `proxy_cache_use_stale updating`. Without them, expiring a hot object can still trigger concurrent upstream refreshes.
-- Entries for files removed by the cache manager stay in the index until the background check reaches them (100 per second). Purges skip them.
+- Entries for files removed by the cache manager stay in the index until the background check reaches them. It covers the index in about ten minutes, at no more than 2,000 files per second. Purges skip them.
+- A wildcard or tag purge collects its whole list of matching files in one step, holding the index lock. A purge matching a very large number of files can delay other workers.
+- Each large purge that reads the cache files does its own walk. Many at once, for example tag purges while the index is incomplete, add up.
+- Caches selected with a variable (`proxy_cache $name`) are not indexed.
 - Cache entries larger in headers than one memory page may not be purgeable after a restart, until they have been requested again.
 - Cache-tag and cache-key indexing are Linux-only, including in packaged dynamic-module installs.
 

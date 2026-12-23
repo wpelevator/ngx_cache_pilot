@@ -127,6 +127,9 @@ ngx_http_cache_pilot_file_cache_purge(void *data, int dirfd, const char *name,
                                       ctx->soft, log);
     if (rc == NGX_OK) {
         ctx->purged++;
+
+    } else if (rc == NGX_ERROR) {
+        ctx->failed = 1;
     }
 
     return rc;
@@ -217,7 +220,7 @@ ngx_http_cache_pilot_partial_completion(ngx_event_t *ev) {
         return;
     }
 
-    if (ctx->rc == NGX_OK) {
+    if (ctx->rc == NGX_OK && !ctx->partial.failed) {
         ngx_http_cache_pilot_record_purge(r,
                                           NGX_HTTP_CACHE_PILOT_PURGE_STATS_WILDCARD,
                                           ctx->partial.soft,
@@ -255,6 +258,10 @@ ngx_http_cache_pilot_partial_match(ngx_http_cache_pilot_partial_ctx_t *data,
     file.offset = file.sys_offset = 0;
     file.fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (file.fd == NGX_INVALID_FILE) {
+        if (ngx_errno != NGX_ENOENT && ngx_errno != NGX_ELOOP) {
+            data->failed = 1;
+        }
+
         return 0;
     }
     file.log = log;
@@ -1237,7 +1244,8 @@ ngx_http_cache_pilot_job_finish(ngx_http_cache_pilot_job_t *job) {
                                       job->match.purged);
     ngx_http_cache_pilot_record_purge_request(r, job->type, job->match.soft);
 
-    return NGX_OK;
+    /* Some matching files are still there. */
+    return job->match.failed ? NGX_ERROR : NGX_OK;
 }
 
 
@@ -1337,6 +1345,7 @@ ngx_http_cache_pilot_file_cache_purge_tagged(void *data, int dirfd,
     ngx_str_t                   *have, *want;
     ngx_uint_t                   i, j;
     ngx_flag_t                   matched;
+    ngx_int_t                    rc;
 
     job = (ngx_http_cache_pilot_job_t *)
           ((u_char *) data - offsetof(ngx_http_cache_pilot_job_t, match));
@@ -1348,8 +1357,13 @@ ngx_http_cache_pilot_file_cache_purge_tagged(void *data, int dirfd,
 
     matched = 0;
 
-    if (ngx_http_cache_index_store_file_tags(pool, dirfd, name, path,
-            job->tag_headers, &tags, log) == NGX_OK) {
+    rc = ngx_http_cache_index_store_file_tags(pool, dirfd, name, path,
+            job->tag_headers, &tags, log);
+    if (rc == NGX_ABORT || rc == NGX_ERROR) {
+        job->match.failed = 1;
+    }
+
+    if (rc == NGX_OK) {
         have = tags->elts;
         want = job->tags->elts;
 
@@ -1645,24 +1659,25 @@ ngx_http_cache_pilot_dispatch_special(ngx_http_request_t *r,
 
     *handled = 0;
 
-    if (ngx_http_cache_index_location_enabled(cplcf)) {
-        tags = NULL;
-        rc = ngx_http_cache_index_request_headers(r, &tags);
-        if (rc == NGX_ERROR) {
-            return NGX_ERROR;
-        }
+    tags = NULL;
+    rc = ngx_http_cache_index_request_headers(r, &tags);
+    if (rc == NGX_ERROR) {
+        return NGX_ERROR;
+    }
 
-        if (rc == NGX_ABORT) {
-            ngx_http_cache_pilot_set_decline_reason(
-                r, NGX_HTTP_CACHE_PILOT_DECLINE_NO_TAGS);
-            *handled = 1;
-            return NGX_DECLINED;
-        }
+    /* A tag purge that cannot be done must not turn into another purge. */
+    if (rc == NGX_ABORT) {
+        ngx_http_cache_pilot_set_decline_reason(r,
+                                                ngx_http_cache_index_location_enabled(cplcf)
+                                                ? NGX_HTTP_CACHE_PILOT_DECLINE_NO_TAGS
+                                                : NGX_HTTP_CACHE_PILOT_DECLINE_INDEX_NOT_CONFIGURED);
+        *handled = 1;
+        return NGX_DECLINED;
+    }
 
-        if (rc == NGX_OK && tags != NULL && tags->nelts > 0) {
-            *handled = 1;
-            return ngx_http_cache_index_purge(r, cache, tags);
-        }
+    if (rc == NGX_OK) {
+        *handled = 1;
+        return ngx_http_cache_index_purge(r, cache, tags);
     }
 
     if (cplcf->conf->purge_all) {

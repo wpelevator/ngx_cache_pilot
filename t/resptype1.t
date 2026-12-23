@@ -8,6 +8,7 @@ repeat_each(1);
 plan tests => repeat_each() * (blocks() * 4 + 3 * 1);
 
 our $http_config = <<'_EOC_';
+    cache_pilot_index_zone_size 8m;
     proxy_cache_path  /tmp/ngx_cache_pilot_cache keys_zone=test_cache:10m;
     proxy_temp_path   /tmp/ngx_cache_pilot_temp 1 2;
     map $request_method $purge_method {

@@ -278,7 +278,7 @@ subtest 'an index zone that is too small does not stop nginx' => sub {
 
     ok(start_nginx('small', $small_port, small_conf('64k')), 'nginx starts');
     is(req('GET', "$small/f1")->{status}, 200, 'requests are served');
-    like(slurp("$root/small/logs/error.log"), qr/ngx_slab_alloc\(\) failed/,
+    like(slurp("$root/small/logs/error.log"), qr/cache_tag index zone is full/,
         'the index zone did run out');
     my $res = req('PURGE', "$small/zz", 'Cache-Tag' => 'other');
     like($res->{content}, qr/"tag": \{"hard": 0\b/, 'a tag nothing carries purges nothing');

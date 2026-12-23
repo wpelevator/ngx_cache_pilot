@@ -16,7 +16,7 @@
  * also handled here through the Linux-specific runtime helpers.
  */
 
-#include "ngx_cache_pilot_index.h"
+#include "ngx_cache_pilot_internal.h"
 
 #if (NGX_LINUX)
 typedef struct {
@@ -143,8 +143,9 @@ ngx_http_cache_pilot_index_response_stored(ngx_http_request_t *r) {
  * responses and purge requests must leave the existing entry alone.
  */
 static void
-ngx_http_cache_pilot_index_commit(ngx_http_request_t *r) {
+ngx_http_cache_pilot_index_write(ngx_http_request_t *r, ngx_uint_t mode) {
 #if (NGX_LINUX)
+    ngx_http_cache_pilot_request_ctx_t  *ctx;
     ngx_http_cache_pilot_loc_conf_t  *cplcf;
     ngx_http_cache_index_store_t     *writer;
     ngx_http_cache_index_zone_t      *zone;
@@ -159,8 +160,13 @@ ngx_http_cache_pilot_index_commit(ngx_http_request_t *r) {
     u = r->upstream;
 
     if (r->cache == NULL || r->cache->file.name.len == 0 || u == NULL
-            || !u->cacheable || !r->cache->updated
-            || !ngx_http_cache_pilot_index_response_stored(r)) {
+            || !u->cacheable) {
+        return;
+    }
+
+    if (mode == NGX_HTTP_CACHE_INDEX_STORED
+            && (!r->cache->updated
+                || !ngx_http_cache_pilot_index_response_stored(r))) {
         return;
     }
 
@@ -181,7 +187,8 @@ ngx_http_cache_pilot_index_commit(ngx_http_request_t *r) {
     zone_name = zone->zone_name;
 
     writer = ngx_http_cache_index_store_writer();
-    if (writer == NULL) {
+    ctx = ngx_http_cache_pilot_get_request_ctx(r);
+    if (writer == NULL || ctx == NULL) {
         return;
     }
 
@@ -212,15 +219,65 @@ ngx_http_cache_pilot_index_commit(ngx_http_request_t *r) {
 
     if (ngx_http_cache_index_store_upsert_file_meta(writer, &zone_name,
             &r->cache->file.name, &cache_key,
-            ngx_time(), 0, tags, 1, r->connection->log) != NGX_OK) {
+            ngx_time(), 0, tags, mode, &ctx->index_seq,
+            r->connection->log) != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                       "cache_tag index update failed for \"%V\"",
                       &r->cache->file.name);
     }
+
+    ctx->index_done = mode == NGX_HTTP_CACHE_INDEX_STORED;
 #else
     (void) r;
+    (void) mode;
 #endif
 }
+
+
+static void
+ngx_http_cache_pilot_index_commit(ngx_http_request_t *r) {
+    ngx_http_cache_pilot_request_ctx_t  *ctx;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_cache_pilot_module);
+    if (ctx != NULL && ctx->index_done) {
+        return;
+    }
+
+    ngx_http_cache_pilot_index_write(r, NGX_HTTP_CACHE_INDEX_STORED);
+}
+
+
+#if (NGX_LINUX)
+
+/*
+ * Called as a response from the upstream is passed on.  nginx stores the file
+ * without telling modules, and a slow client can hold the request open long
+ * after that, so the entry is announced with the first output, before the file
+ * can be in place, and confirmed as soon as it is seen to be stored.
+ */
+static void
+ngx_http_cache_pilot_index_output(ngx_http_request_t *r) {
+    ngx_http_cache_pilot_request_ctx_t  *ctx;
+
+    if (r->cache == NULL || r->cached || r->upstream == NULL
+            || r->upstream->pipe == NULL || !r->upstream->cacheable) {
+        return;
+    }
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_cache_pilot_module);
+    if (ctx != NULL && ctx->index_done) {
+        return;
+    }
+
+    if (r->cache->updated && ngx_http_cache_pilot_index_response_stored(r)) {
+        ngx_http_cache_pilot_index_write(r, NGX_HTTP_CACHE_INDEX_STORED);
+
+    } else if (ctx == NULL || ctx->index_seq == 0) {
+        ngx_http_cache_pilot_index_write(r, NGX_HTTP_CACHE_INDEX_PENDING);
+    }
+}
+
+#endif
 
 
 static ngx_int_t
@@ -260,22 +317,11 @@ ngx_http_cache_pilot_index_header_filter(ngx_http_request_t *r) {
 }
 
 
-/*
- * A subrequest passes its last buffer here once nginx has stored the response,
- * long before the pool cleanup of a large sliced or SSI request runs.
- */
 static ngx_int_t
 ngx_http_cache_pilot_index_body_filter(ngx_http_request_t *r, ngx_chain_t *in) {
-    ngx_chain_t  *cl;
-
-    if (r != r->main && r->cache != NULL && r->upstream != NULL) {
-        for (cl = in; cl != NULL; cl = cl->next) {
-            if (cl->buf->last_in_chain) {
-                ngx_http_cache_pilot_index_commit(r);
-                break;
-            }
-        }
-    }
+#if (NGX_LINUX)
+    ngx_http_cache_pilot_index_output(r);
+#endif
 
     return ngx_http_next_cache_pilot_index_body_filter(r, in);
 }

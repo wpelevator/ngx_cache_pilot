@@ -8,6 +8,7 @@ use strict;
 use warnings;
 
 use FindBin;
+use IO::Socket::INET;
 use POSIX ();
 use Test::More;
 
@@ -16,15 +17,45 @@ use Pilot::Server;
 
 my $port   = free_port();
 my $origin = free_port();
+my $fcgi   = free_port();
+my $static = free_port();
 my $main   = "http://127.0.0.1:$port";
-my $origin_pid;
+my ($origin_pid, $fcgi_pid);
 
 END {
-    if ($origin_pid) {
+    for my $pid (grep { $_ } $origin_pid, $fcgi_pid) {
         local $?;
-        kill 'TERM', $origin_pid;
-        waitpid $origin_pid, 0;
+        kill 'TERM', $pid;
+        waitpid $pid, 0;
     }
+}
+
+# A FastCGI origin whose first response header is the tag.
+sub start_fcgi {
+    my $server = listener($fcgi) or die "fcgi: $!";
+
+    $fcgi_pid = fork() // die "fork: $!";
+    if ($fcgi_pid) {
+        close $server;
+        return;
+    }
+
+    while (my $client = $server->accept) {
+        while (read($client, my $head, 8) == 8) {
+            my (undef, $type, $id, $len, $pad) = unpack('CCnnC', $head);
+            read($client, my $data, $len + $pad) if $len + $pad;
+            last if $type == 5 && !$len;
+        }
+        my $record = sub {
+            my ($type, $data) = @_;
+            return pack('CCnnCC', 1, $type, 1, length $data, 0, 0) . $data;
+        };
+        print {$client}
+            $record->(6, "Cache-Tag: fcgi\r\nContent-Type: text/plain\r\n\r\nok"),
+            $record->(6, ''), $record->(3, "\0" x 8);
+        close $client;
+    }
+    POSIX::_exit(0);
 }
 
 # Answers with a version number that grows per path.  While a "hold" file for a
@@ -80,6 +111,14 @@ sub start_origin {
 my $conf = <<"CONF";
     proxy_cache_path $root/cache keys_zone=main:10m;
     cache_pilot_index_zone_size 8m;
+    cache_pilot_tag_headers Surrogate-Key Cache-Tag Cache-Groups;
+    fastcgi_cache_path $root/fcgi keys_zone=fcgi:10m;
+
+    server {
+        listen $static;
+        root $root;
+        add_header Cache-Tag large;
+    }
 
     map \$upstream_cache_status \$cache_status {
         HIT         "nginx; hit";
@@ -99,6 +138,18 @@ my $conf = <<"CONF";
         add_header Cache-Status \$cache_status;
         cache_pilot_purge_mode_header X-Mode;
 
+        location /fcgi {
+            fastcgi_pass 127.0.0.1:$fcgi;
+            fastcgi_cache fcgi;
+            fastcgi_cache_key \$uri;
+            fastcgi_cache_valid 200 10m;
+            fastcgi_cache_purge \$pm;
+        }
+        location /large {
+            proxy_pass http://127.0.0.1:$static;
+            proxy_cache main;
+            proxy_cache_purge \$pm;
+        }
         location / {
             proxy_pass http://127.0.0.1:$origin;
             proxy_cache main;
@@ -152,7 +203,10 @@ sub release {
     unlink "$root/hold-$name";
 }
 
+spew("$root/large", 'x' x (30 * 1024 * 1024));
+chmod 0644, "$root/large";
 start_origin();
+start_fcgi();
 start_nginx('main', $port, $conf) or BAIL_OUT('nginx does not start');
 
 subtest 'Cache-Groups are purged by group name' => sub {
@@ -208,6 +262,27 @@ subtest 'a soft purge serves the stale copy while one request refreshes it' => s
 
     ok(wait_until(sub { req('GET', "$main/stale/a")->{content} eq 'version 2' }),
         'refreshed copy served');
+};
+
+subtest 'a response is purgeable by tag while a slow client still reads it' => sub {
+    # Sends the request and reads nothing.
+    my $slow = IO::Socket::INET->new(PeerAddr => "127.0.0.1:$port") or die $!;
+    my $before = cache_files("$root/cache");
+    print {$slow} "GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    ok(wait_until(sub { cache_files("$root/cache") > $before }), 'stored');
+
+    my $res = req('PURGE', "$main/zz", 'Cache-Tag' => 'large');
+    like($res->{content}, qr/"tag": \{"hard": 1\b/, 'purged');
+    isnt(cache_status("$main/large"), 'HIT', 'entry gone');
+    close $slow;
+};
+
+subtest 'FastCGI tags are read back from cache files' => sub {
+    prime("$main/fcgi/a");
+    stop_nginx('main');
+    start_nginx('main', $port, $conf) or BAIL_OUT('nginx does not restart');
+    my $res = req('PURGE', "$main/fcgi/zz", 'Cache-Tag' => 'fcgi');
+    like($res->{content}, qr/"tag": \{"hard": 1\b/, 'purged after a restart');
 };
 
 # A known limitation, described in the README.
