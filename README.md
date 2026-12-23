@@ -59,7 +59,7 @@ A purge that resolves the key and unlinks one file therefore removes at most one
 
 Upstream handles this with its `cache_purge_vary_aware` directive, which is off by default. After deleting the primary file it walks the whole cache directory, reads the stored key out of every file, and deletes each one that matches. That works, but the cost scales with the size of the cache on every purge.
 
-This module keeps an index of which files belong to which cache key, so fanout is a lookup instead of a directory walk. When the index is not ready, an exact-key purge falls back to the single resolved file and does not walk the tree. See [Known issues](#known-issues).
+This module keeps an index of which files belong to which cache key, so fanout is a lookup instead of a directory walk. While the index is still being built, an exact-key purge covers the resolved file plus whatever variants are already indexed, and does not walk the tree. See [Known issues](#known-issues).
 
 ### Purging by tag, and expiring instead of deleting
 
@@ -253,7 +253,9 @@ curl -X PURGE /page*
 
 The asterisk must be the last character of the key, which means `$uri` must be last in your configured cache key.
 
-When key-index data is ready for the zone, wildcard purges match against in-memory key metadata and avoid a filesystem walk. That is still a linear scan over the zone's indexed files rather than a prefix tree. Without index data, wildcard purges walk the cache tree on disk.
+Purge walks never follow symbolic links below the cache path, and only touch files named like nginx cache files. A symlinked cache path itself works, but cache subdirectories that are symlinks are skipped.
+
+When key-index data is ready for the zone, wildcard purges match against in-memory key metadata and avoid a filesystem walk. That is still a linear scan over the zone's indexed files rather than a prefix tree. Until the index is complete, wildcard purges walk the cache tree on disk. Index matching is case-sensitive, while the disk walk is not.
 
 ### Cache tags
 
@@ -263,7 +265,9 @@ To purge, send a normal `PURGE` request to a purge-enabled location with one or 
 
 A `PURGE` request to a tag-enabled location that carries no tag headers falls back to ordinary key-based purging.
 
-Hard tag purges hand backend index deletions to the owning worker asynchronously, so a `200` means the delete work was accepted, not that the in-memory index has already caught up. Transient index-maintenance failures are logged and do not turn an otherwise successful purge into a `500`. The response reflects whether cache files were purged, not whether every index update landed.
+Tags are case-sensitive. They are read from the upstream response, including headers hidden from clients with `proxy_hide_header`, and from headers nginx adds. After a restart the index is rebuilt from the cache files, which hold the upstream headers only.
+
+Tag purges are declined until the index for the zone is complete. Index-maintenance failures are logged and do not turn an otherwise successful purge into a `500`.
 
 ### Soft purge
 
@@ -457,10 +461,14 @@ Rebuild time is roughly linear in the number of cache files and the cost of read
 
 ## Known issues
 
-- Exact-key fanout across `Vary` variants depends on index readiness. When the index is unavailable or still bootstrapping, an exact-key purge targets only the directly resolved file and does not fall back to a full cache scan.
+- Exact-key fanout across `Vary` variants depends on the index. Without it (indexing off, not on Linux, or still bootstrapping) an exact-key purge targets the file selected by the purge request's own headers, plus any variants already indexed, and does not fall back to a full cache scan.
+- If the index zone runs out of memory, the affected cache zone is marked incomplete: tag purges are declined and wildcard purges walk the disk. nginx keeps running. Raising `cache_pilot_index_zone_size` (or restarting nginx) creates a fresh index.
+- Entries written by subrequests (slices, SSI includes) are indexed when the whole request finishes, so a tag purge during a long download can miss them.
+- nginx starts its cache loader about a minute after boot, and tag purges are declined until the index has been built after that.
 - Wildcard purges use a linear scan over in-memory key metadata even when the index is ready. That avoids the filesystem walk but is not a dedicated prefix index.
 - Soft purge does not enforce `proxy_cache_lock` or `proxy_cache_use_stale updating`. Without them, expiring a hot object can still trigger concurrent upstream refreshes.
 - Cache manager expirations can leave stale index entries behind temporarily. They are removed lazily when a purge path hits `ENOENT` for the file.
+- Cache entries larger in headers than one memory page may not be purgeable after a restart, until they have been requested again.
 - Cache-tag and cache-key indexing are Linux-only, including in packaged dynamic-module installs.
 
 ## Development

@@ -40,6 +40,8 @@ struct ngx_http_cache_index_shm_zone_s {
     ngx_rbtree_t                   tag_index;
     ngx_rbtree_node_t              tag_sentinel;
     ngx_flag_t                     bootstrap_complete;
+    /* An entry was lost, so results from this zone cannot be trusted. */
+    ngx_flag_t                     incomplete;
     time_t                         last_bootstrap_at;
     time_t                         last_updated_at;
     size_t                         name_len;

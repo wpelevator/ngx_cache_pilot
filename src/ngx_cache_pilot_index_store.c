@@ -1031,6 +1031,7 @@ ngx_http_cache_index_store_shm_upsert_file_meta(ngx_http_cache_index_store_t *st
 
     file = ngx_http_cache_index_store_shm_alloc_locked(ctx, alloc_size);
     if (file == NULL) {
+        zone->incomplete = 1;
         ngx_shmtx_unlock(&ctx->shpool->mutex);
         return NGX_ERROR;
     }
@@ -1068,6 +1069,7 @@ ngx_http_cache_index_store_shm_upsert_file_meta(ngx_http_cache_index_store_t *st
     if (ngx_http_cache_index_store_shm_link_exact_key_locked(ctx, zone, file)
             != NGX_OK) {
         ngx_http_cache_index_store_shm_remove_file_locked(ctx, zone, file);
+        zone->incomplete = 1;
         ngx_shmtx_unlock(&ctx->shpool->mutex);
         return NGX_ERROR;
     }
@@ -1075,6 +1077,7 @@ ngx_http_cache_index_store_shm_upsert_file_meta(ngx_http_cache_index_store_t *st
     if (ngx_http_cache_index_store_shm_link_tags_locked(ctx, zone, file, tags)
             != NGX_OK) {
         ngx_http_cache_index_store_shm_remove_file_locked(ctx, zone, file);
+        zone->incomplete = 1;
         ngx_shmtx_unlock(&ctx->shpool->mutex);
         return NGX_ERROR;
     }
@@ -1302,14 +1305,19 @@ ngx_http_cache_index_store_shm_get_zone_state(ngx_http_cache_index_store_t *stor
     state->bootstrap_complete = 0;
     state->last_bootstrap_at = 0;
     state->last_updated_at = 0;
+    state->incomplete = 0;
 
     ctx = store->ctx;
     ngx_shmtx_lock(&ctx->shpool->mutex);
     zone = ngx_http_cache_index_store_shm_lookup_zone(ctx->sh, zone_name);
     if (zone != NULL) {
-        state->bootstrap_complete = zone->bootstrap_complete;
-        state->last_bootstrap_at = zone->last_bootstrap_at;
-        state->last_updated_at = zone->last_updated_at;
+        state->incomplete = zone->incomplete;
+
+        if (!zone->incomplete) {
+            state->bootstrap_complete = zone->bootstrap_complete;
+            state->last_bootstrap_at = zone->last_bootstrap_at;
+            state->last_updated_at = zone->last_updated_at;
+        }
     }
     ngx_shmtx_unlock(&ctx->shpool->mutex);
 
@@ -1481,7 +1489,7 @@ ngx_http_cache_index_push_unique(ngx_pool_t *pool, ngx_array_t *tags,
     tag = tags->elts;
     for (i = 0; i < tags->nelts; i++) {
         if (tag[i].len == len
-                && ngx_strncasecmp(tag[i].data, data, len) == 0) {
+                && ngx_strncmp(tag[i].data, data, len) == 0) {
             return NGX_OK;
         }
     }
@@ -1519,12 +1527,13 @@ ngx_http_cache_index_parse_file(ngx_pool_t *pool, ngx_str_t *path,
                                 ngx_array_t *headers, ngx_array_t **tags,
                                 ngx_str_t *cache_key_text,
                                 time_t *mtime, off_t *size, ngx_log_t *log) {
-    static u_char        key_hdr[] = "KEY:";
+    ngx_http_file_cache_header_t  *ch;
     ngx_file_info_t      fi;
     ngx_file_t           file;
     u_char              *buf;
     ssize_t              n;
     size_t               max_read, i, j, line_end, value_start;
+    size_t               key_start, headers_end;
     ngx_array_t         *result;
     ngx_str_t           *header;
 
@@ -1549,7 +1558,8 @@ ngx_http_cache_index_parse_file(ngx_pool_t *pool, ngx_str_t *path,
     ngx_memzero(&file, sizeof(ngx_file_t));
     file.name = *path;
     file.log = log;
-    file.fd = ngx_open_file(path->data, NGX_FILE_RDONLY, NGX_FILE_OPEN, 0);
+    file.fd = ngx_open_file(path->data, NGX_FILE_RDONLY | O_NOFOLLOW,
+                            NGX_FILE_OPEN, 0);
     if (file.fd == NGX_INVALID_FILE) {
         return NGX_DECLINED;
     }
@@ -1566,36 +1576,34 @@ ngx_http_cache_index_parse_file(ngx_pool_t *pool, ngx_str_t *path,
         return NGX_ERROR;
     }
 
-    for (i = 0; i < (size_t) n; i++) {
-        if (i != 0 && buf[i - 1] != '\n') {
-            continue;
-        }
+    /*
+     * A cache file is a binary header, "\nKEY: <key>\n", the upstream headers
+     * and then the body.  The header gives the offsets, so the key is read
+     * whole (it can contain newlines) and the body is never scanned.
+     */
+    ch = (ngx_http_file_cache_header_t *) buf;
+    key_start = sizeof(ngx_http_file_cache_header_t) + sizeof("\nKEY: ") - 1;
 
-        /* Extract KEY: line (capture whole value, not token-split) */
-        if (cache_key_text->len == 0
-                && i + 4 <= (size_t) n
-                && ngx_strncasecmp(buf + i, key_hdr, 4) == 0) {
-            value_start = i + 4;
-            while (value_start < (size_t) n
-                    && (buf[value_start] == ' ' || buf[value_start] == '\t')) {
-                value_start++;
-            }
-            line_end = value_start;
-            while (line_end < (size_t) n
-                    && buf[line_end] != '\n' && buf[line_end] != '\r') {
-                line_end++;
-            }
-            if (line_end > value_start) {
-                cache_key_text->data = ngx_pnalloc(pool,
-                                                   line_end - value_start + 1);
-                if (cache_key_text->data == NULL) {
-                    return NGX_ERROR;
-                }
-                ngx_memcpy(cache_key_text->data, buf + value_start,
-                           line_end - value_start);
-                cache_key_text->len = line_end - value_start;
-                cache_key_text->data[cache_key_text->len] = '\0';
-            }
+    if ((size_t) n < sizeof(ngx_http_file_cache_header_t)
+            || ch->version != NGX_HTTP_CACHE_VERSION
+            || ch->header_start <= key_start
+            || ch->header_start > (size_t) n) {
+        return NGX_DECLINED;
+    }
+
+    cache_key_text->len = ch->header_start - 1 - key_start;
+    cache_key_text->data = ngx_pnalloc(pool, cache_key_text->len + 1);
+    if (cache_key_text->data == NULL) {
+        return NGX_ERROR;
+    }
+    ngx_memcpy(cache_key_text->data, buf + key_start, cache_key_text->len);
+    cache_key_text->data[cache_key_text->len] = '\0';
+
+    headers_end = ngx_min((size_t) ch->body_start, (size_t) n);
+
+    for (i = ch->header_start; i < headers_end; i++) {
+        if (i != ch->header_start && buf[i - 1] != '\n') {
+            continue;
         }
 
         if (headers == NULL) {
@@ -1604,7 +1612,7 @@ ngx_http_cache_index_parse_file(ngx_pool_t *pool, ngx_str_t *path,
 
         header = headers->elts;
         for (j = 0; j < headers->nelts; j++) {
-            if (i + header[j].len + 1 >= (size_t) n) {
+            if (i + header[j].len + 1 >= headers_end) {
                 continue;
             }
 
@@ -1614,13 +1622,13 @@ ngx_http_cache_index_parse_file(ngx_pool_t *pool, ngx_str_t *path,
             }
 
             value_start = i + header[j].len + 1;
-            while (value_start < (size_t) n
+            while (value_start < headers_end
                     && (buf[value_start] == ' ' || buf[value_start] == '\t')) {
                 value_start++;
             }
 
             line_end = value_start;
-            while (line_end < (size_t) n && buf[line_end] != '\n'
+            while (line_end < headers_end && buf[line_end] != '\n'
                     && buf[line_end] != '\r') {
                 line_end++;
             }

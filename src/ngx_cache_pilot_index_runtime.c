@@ -1,16 +1,12 @@
 /*
  * Cache index runtime.
  *
- * Replaces the Linux-only inotify watcher with two nginx-native hooks:
+ * Replaces the Linux-only inotify watcher with an nginx-native hook:
  *
- *  - Header filter: fires as nginx sends the upstream response headers.
- *    When the response is being written to cache (r->upstream->cacheable),
- *    the configured tag headers are extracted from r->headers_out and stashed
- *    on a per-request context.
- *
- *  - Log phase handler: fires after the response is fully sent.  If the
- *    context was stashed (indicating a cache write), the SHM index is updated
- *    directly - no file re-reading, no inotify FD, no delay.
+ *  - Log phase handler: fires after the response is fully sent.  If it was
+ *    stored in the cache, the SHM index is updated directly from the response
+ *    headers - no file re-reading, no inotify FD, no delay.  Subrequests have
+ *    no log phase, so a header filter defers theirs to a pool cleanup.
  *
  * Cache manager expirations leave stale index entries; these are cleaned up
  * lazily when a tag purge attempts to delete an already-gone file (ENOENT is
@@ -21,36 +17,42 @@
  */
 
 #include "ngx_cache_pilot_index.h"
+#include "ngx_cache_pilot_walk.h"
+
+#if (NGX_LINUX)
+typedef struct {
+    ngx_http_cache_index_store_t  *store;
+    ngx_http_cache_index_zone_t   *zone;
+} ngx_http_cache_index_scan_t;
+#endif
 
 static ngx_http_output_header_filter_pt  ngx_http_next_cache_pilot_index_header_filter;
+static ngx_flag_t  ngx_http_cache_pilot_index_filters_installed;
 
-static ngx_int_t ngx_http_cache_pilot_index_response_headers(
+static ngx_int_t ngx_http_cache_pilot_index_header_filter(ngx_http_request_t *r);
+#if (NGX_LINUX)
+static ngx_flag_t ngx_http_cache_pilot_index_response_stored(
+    ngx_http_request_t *r);
+#endif
+static ngx_int_t ngx_http_cache_pilot_index_list_tags(ngx_http_request_t *r,
+        ngx_http_cache_pilot_loc_conf_t *cplcf, ngx_list_t *headers,
+        ngx_array_t *tags);
+static ngx_int_t ngx_http_cache_pilot_index_response_tags(
     ngx_http_request_t *r, ngx_http_cache_pilot_loc_conf_t *cplcf,
     ngx_array_t **tags);
-static ngx_int_t ngx_http_cache_pilot_index_header_filter(ngx_http_request_t *r);
 static ngx_int_t ngx_http_cache_pilot_index_log_handler(ngx_http_request_t *r);
 
 
-/*
- * Extract tag header values from r->headers_out.
- * Mirrors ngx_http_cache_index_request_headers() (index.c:44) but reads
- * the upstream response headers rather than the incoming request headers.
- */
 static ngx_int_t
-ngx_http_cache_pilot_index_response_headers(ngx_http_request_t *r,
-        ngx_http_cache_pilot_loc_conf_t *cplcf, ngx_array_t **tags) {
+ngx_http_cache_pilot_index_list_tags(ngx_http_request_t *r,
+                                     ngx_http_cache_pilot_loc_conf_t *cplcf, ngx_list_t *headers,
+                                     ngx_array_t *tags) {
     ngx_list_part_t  *part;
     ngx_table_elt_t  *header;
     ngx_str_t        *wanted;
     ngx_uint_t        i, j;
-    ngx_array_t      *result;
 
-    result = ngx_array_create(r->pool, 4, sizeof(ngx_str_t));
-    if (result == NULL) {
-        return NGX_ERROR;
-    }
-
-    part = &r->headers_out.headers.part;
+    part = &headers->part;
     header = part->elts;
     wanted = cplcf->cache_tag_headers->elts;
 
@@ -65,107 +67,88 @@ ngx_http_cache_pilot_index_response_headers(ngx_http_request_t *r,
         }
 
         for (j = 0; j < cplcf->cache_tag_headers->nelts; j++) {
-            if (header[i].key.len != wanted[j].len) {
-                continue;
-            }
-
-            if (ngx_strncasecmp(header[i].key.data, wanted[j].data,
-                                wanted[j].len) != 0) {
+            if (header[i].key.len != wanted[j].len
+                    || ngx_strncasecmp(header[i].key.data, wanted[j].data,
+                                       wanted[j].len) != 0) {
                 continue;
             }
 
             if (ngx_http_cache_index_extract_tokens(r->pool,
                                                     header[i].value.data, header[i].value.len,
-                                                    result, r->connection->log) != NGX_OK) {
+                                                    tags, r->connection->log) != NGX_OK) {
                 return NGX_ERROR;
             }
         }
     }
 
-    *tags = result;
     return NGX_OK;
 }
 
 
 /*
- * Header filter: stash tags for any request that will write a cache entry.
- *
- * r->upstream->cacheable is set by the upstream module once it has decided
- * the response may be stored, so at this point the response headers are
- * available in r->headers_out and the decision to cache has been made.
+ * Tags of a stored response: the upstream headers, which include those hidden
+ * from the client, plus headers added by nginx itself.
  */
 static ngx_int_t
-ngx_http_cache_pilot_index_header_filter(ngx_http_request_t *r) {
-#if (NGX_LINUX)
-    ngx_http_cache_pilot_loc_conf_t  *cplcf;
-    ngx_http_cache_pilot_request_ctx_t *ctx;
-    ngx_http_cache_index_zone_t      *zone;
-    ngx_array_t                      *tags;
-
-    if (r->cache == NULL
-            || r->upstream == NULL
-            || !r->upstream->cacheable) {
-        goto done;
-    }
-
-    cplcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_pilot_module);
-    if (!ngx_http_cache_index_location_enabled(cplcf)) {
-        goto done;
-    }
-
-    zone = ngx_http_cache_index_lookup_zone(r->cache->file_cache);
-    if (zone == NULL) {
-        goto done;
-    }
-
-    if (ngx_http_cache_index_store_writer() == NULL) {
-        goto done;
-    }
-
-    if (ngx_http_cache_pilot_index_response_headers(r, cplcf, &tags) != NGX_OK) {
+ngx_http_cache_pilot_index_response_tags(ngx_http_request_t *r,
+        ngx_http_cache_pilot_loc_conf_t *cplcf, ngx_array_t **tags) {
+    *tags = ngx_array_create(r->pool, 4, sizeof(ngx_str_t));
+    if (*tags == NULL) {
         return NGX_ERROR;
     }
 
-    ctx = ngx_http_get_module_ctx(r, ngx_http_cache_pilot_module);
-    if (ctx == NULL) {
-        ctx = ngx_pcalloc(r->pool, sizeof(*ctx));
-        if (ctx == NULL) {
-            return NGX_ERROR;
-        }
-
-        ngx_http_set_ctx(r, ctx, ngx_http_cache_pilot_module);
+    if (ngx_http_cache_pilot_index_list_tags(r, cplcf,
+            &r->upstream->headers_in.headers, *tags) != NGX_OK) {
+        return NGX_ERROR;
     }
 
-    ctx->index_tags = tags;
-    ctx->index_zone_name = zone->zone_name;
-
-done:
-#endif
-
-    return ngx_http_next_cache_pilot_index_header_filter(r);
+    return ngx_http_cache_pilot_index_list_tags(r, cplcf,
+            &r->headers_out.headers, *tags);
 }
 
 
+#if (NGX_LINUX)
+
 /*
- * Log phase handler: commit the SHM index entry for a freshly written cache
- * file.  Runs after the response is sent; the SHM write is in-memory and fast.
- *
- * The header filter normally stashes the request context for cacheable upstream
- * responses.  Some no-tag cache writes can reach log phase without that
- * context, so the log handler can lazily recover the index zone and empty tag
- * set from the request before writing metadata.
- *
- * If the upstream response turned out to be non-cacheable despite the initial
- * header verdict (e.g. a downstream filter cleared cacheable), we silently
- * insert a stale entry; the purge code handles this gracefully via ENOENT.
+ * "updated" is also set when nginx discards the temporary file, so repeat the
+ * rule ngx_http_upstream_process_request() uses to keep a response.
  */
-static ngx_int_t
-ngx_http_cache_pilot_index_log_handler(ngx_http_request_t *r) {
+static ngx_flag_t
+ngx_http_cache_pilot_index_response_stored(ngx_http_request_t *r) {
+    ngx_event_pipe_t  *p;
+
+    p = r->upstream->pipe;
+    if (p == NULL) {
+        return 0;
+    }
+
+    if (p->upstream_done) {
+        return 1;
+    }
+
+    return p->upstream_eof && p->length == -1
+           && (r->upstream->headers_in.content_length_n == -1
+               || r->upstream->headers_in.content_length_n
+               == p->temp_file->offset - (off_t) r->cache->body_start);
+}
+
+#endif
+
+
+/*
+ * Commit the SHM index entry for a freshly written cache file.  This happens
+ * after the response is sent; the SHM write is in-memory and fast.
+ *
+ * Only requests that stored a response are indexed.  Cache hits, uncacheable
+ * responses and purge requests must leave the existing entry alone.
+ */
+static void
+ngx_http_cache_pilot_index_commit(ngx_http_request_t *r) {
 #if (NGX_LINUX)
     ngx_http_cache_pilot_loc_conf_t  *cplcf;
-    ngx_http_cache_pilot_request_ctx_t *ctx;
     ngx_http_cache_index_store_t     *writer;
     ngx_http_cache_index_zone_t      *zone;
+    ngx_http_upstream_t              *u;
     ngx_array_t                      *tags;
     ngx_str_t                         cache_key;
     ngx_str_t                        *key_parts;
@@ -173,44 +156,33 @@ ngx_http_cache_pilot_index_log_handler(ngx_http_request_t *r) {
     size_t                            key_len;
     ngx_uint_t                        i;
 
-    ctx = ngx_http_get_module_ctx(r, ngx_http_cache_pilot_module);
-    if (r->cache == NULL || r->cache->file.name.len == 0) {
-        return NGX_OK;
+    u = r->upstream;
+
+    if (r->cache == NULL || r->cache->file.name.len == 0 || u == NULL
+            || !u->cacheable || !r->cache->updated
+            || !ngx_http_cache_pilot_index_response_stored(r)) {
+        return;
     }
 
-    tags = NULL;
-    ngx_str_null(&zone_name);
-
-    if (ctx != NULL && ctx->index_tags != NULL) {
-        tags = ctx->index_tags;
-        zone_name = ctx->index_zone_name;
-    } else {
-        if (r->upstream != NULL
-                && r->upstream->cache_status == NGX_HTTP_CACHE_HIT) {
-            return NGX_OK;
-        }
-
-        cplcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_pilot_module);
-        if (!ngx_http_cache_index_location_enabled(cplcf)) {
-            return NGX_OK;
-        }
-
-        zone = ngx_http_cache_index_lookup_zone(r->cache->file_cache);
-        if (zone == NULL) {
-            return NGX_OK;
-        }
-
-        if (ngx_http_cache_pilot_index_response_headers(r, cplcf, &tags)
-                != NGX_OK) {
-            return NGX_OK;
-        }
-
-        zone_name = zone->zone_name;
+    cplcf = ngx_http_get_module_loc_conf(r, ngx_http_cache_pilot_module);
+    if (!ngx_http_cache_index_location_enabled(cplcf)) {
+        return;
     }
+
+    zone = ngx_http_cache_index_lookup_zone(r->cache->file_cache);
+    if (zone == NULL) {
+        return;
+    }
+
+    if (ngx_http_cache_pilot_index_response_tags(r, cplcf, &tags) != NGX_OK) {
+        return;
+    }
+
+    zone_name = zone->zone_name;
 
     writer = ngx_http_cache_index_store_writer();
     if (writer == NULL) {
-        return NGX_OK;
+        return;
     }
 
     /* Assemble the full cache key by concatenating all key components.
@@ -223,7 +195,7 @@ ngx_http_cache_pilot_index_log_handler(ngx_http_request_t *r) {
 
     cache_key.data = ngx_pnalloc(r->pool, key_len + 1);
     if (cache_key.data == NULL) {
-        return NGX_OK;
+        return;
     }
 
     cache_key.len = 0;
@@ -245,14 +217,51 @@ ngx_http_cache_pilot_index_log_handler(ngx_http_request_t *r) {
                       "cache_tag index update failed for \"%V\"",
                       &r->cache->file.name);
     }
+#else
+    (void) r;
 #endif
+}
+
+
+static ngx_int_t
+ngx_http_cache_pilot_index_log_handler(ngx_http_request_t *r) {
+    ngx_http_cache_pilot_index_commit(r);
 
     return NGX_OK;
 }
 
 
+static void
+ngx_http_cache_pilot_index_cleanup(void *data) {
+    ngx_http_cache_pilot_index_commit(*(ngx_http_request_t **) data);
+}
+
+
 /*
- * Register the header filter and log phase handler.
+ * Subrequests (slices, SSI includes, background updates) fill the cache but
+ * skip the log phase, so commit theirs when the request pool is destroyed.
+ */
+static ngx_int_t
+ngx_http_cache_pilot_index_header_filter(ngx_http_request_t *r) {
+    ngx_pool_cleanup_t   *cln;
+
+    if (r != r->main && r->cache != NULL && r->upstream != NULL
+            && r->upstream->cacheable) {
+        cln = ngx_pool_cleanup_add(r->pool, sizeof(ngx_http_request_t *));
+        if (cln == NULL) {
+            return NGX_ERROR;
+        }
+
+        *(ngx_http_request_t **) cln->data = r;
+        cln->handler = ngx_http_cache_pilot_index_cleanup;
+    }
+
+    return ngx_http_next_cache_pilot_index_header_filter(r);
+}
+
+
+/*
+ * Register the log phase handler.
  * Called from the postconfiguration slot in the module context.
  */
 ngx_int_t
@@ -260,8 +269,8 @@ ngx_http_cache_pilot_index_postconfiguration(ngx_conf_t *cf) {
     ngx_http_handler_pt        *h;
     ngx_http_core_main_conf_t  *cmcf;
 
-    ngx_http_next_cache_pilot_index_header_filter = ngx_http_top_header_filter;
-    ngx_http_top_header_filter = ngx_http_cache_pilot_index_header_filter;
+    /* Parsing a configuration rebuilds the filter chain without ours. */
+    ngx_http_cache_pilot_index_filters_installed = 0;
 
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
 
@@ -276,9 +285,26 @@ ngx_http_cache_pilot_index_postconfiguration(ngx_conf_t *cf) {
 }
 
 
+/*
+ * The header filter cannot be installed from postconfiguration: the module runs
+ * before nginx's own header filter module, which starts the chain afresh.
+ */
+void
+ngx_http_cache_pilot_index_init_filters(void) {
+    if (ngx_http_cache_pilot_index_filters_installed) {
+        return;
+    }
+
+    ngx_http_cache_pilot_index_filters_installed = 1;
+    ngx_http_next_cache_pilot_index_header_filter = ngx_http_top_header_filter;
+    ngx_http_top_header_filter = ngx_http_cache_pilot_index_header_filter;
+}
+
+
 #if (NGX_LINUX)
 
 static ngx_http_cache_index_watch_runtime_t ngx_http_cache_index_watch_runtime;
+static ngx_connection_t  ngx_http_cache_index_dummy_connection;
 
 static void ngx_http_cache_index_zone_insert(ngx_rbtree_node_t *temp,
         ngx_rbtree_node_t *node, ngx_rbtree_node_t *sentinel);
@@ -291,11 +317,8 @@ static ngx_int_t ngx_http_cache_index_zone_state_cache_sync(ngx_cycle_t *cycle,
 static ngx_int_t ngx_http_cache_index_scan_zone(
     ngx_http_cache_index_store_t *store, ngx_http_cache_index_zone_t *zone,
     ngx_cycle_t *cycle);
-static ngx_int_t ngx_http_cache_index_scan_recursive(
-    ngx_http_cache_index_store_t *store, ngx_http_cache_index_zone_t *zone,
-    ngx_str_t *path, ngx_cycle_t *cycle, time_t min_mtime);
-static ngx_int_t ngx_http_cache_index_join_path(ngx_log_t *log, ngx_str_t *base,
-        const char *name, ngx_str_t *out);
+static ngx_int_t ngx_http_cache_index_scan_file(void *data, int dirfd,
+        const char *name, ngx_str_t *path, ngx_log_t *log);
 static ngx_int_t ngx_http_cache_index_runtime_init_zones(
     ngx_cycle_t *cycle, ngx_http_cache_pilot_main_conf_t *pmcf);
 static ngx_int_t ngx_http_cache_index_try_bootstrap_zones(ngx_cycle_t *cycle,
@@ -391,6 +414,8 @@ static ngx_int_t
 ngx_http_cache_index_scan_zone(ngx_http_cache_index_store_t *store,
                                ngx_http_cache_index_zone_t *zone,
                                ngx_cycle_t *cycle) {
+    ngx_http_cache_index_scan_t  scan;
+
     if (zone == NULL || zone->cache == NULL || zone->cache->path == NULL) {
         return NGX_DECLINED;
     }
@@ -398,8 +423,12 @@ ngx_http_cache_index_scan_zone(ngx_http_cache_index_store_t *store,
     ngx_log_error(NGX_LOG_NOTICE, cycle->log, 0,
                   "cache_tag bootstrap zone \"%V\"", &zone->zone_name);
 
-    if (ngx_http_cache_index_scan_recursive(store, zone,
-                                            &zone->cache->path->name, cycle, 0) != NGX_OK) {
+    scan.store = store;
+    scan.zone = zone;
+
+    if (ngx_http_cache_pilot_walk(&zone->cache->path->name,
+                                  ngx_http_cache_index_scan_file, &scan,
+                                  cycle->log) != NGX_OK) {
         return NGX_ERROR;
     }
 
@@ -483,71 +512,18 @@ ngx_http_cache_index_lookup_zone_index(ngx_http_file_cache_t *cache) {
 }
 
 static ngx_int_t
-ngx_http_cache_index_scan_recursive(ngx_http_cache_index_store_t *store,
-                                    ngx_http_cache_index_zone_t *zone,
-                                    ngx_str_t *path, ngx_cycle_t *cycle,
-                                    time_t min_mtime) {
-    DIR            *dir;
-    struct dirent  *entry;
-    ngx_str_t       child;
-    ngx_file_info_t fi;
+ngx_http_cache_index_scan_file(void *data, int dirfd, const char *name,
+                               ngx_str_t *path, ngx_log_t *log) {
+    ngx_http_cache_index_scan_t  *scan = data;
 
-    dir = opendir((const char *) path->data);
-    if (dir == NULL) {
-        return NGX_DECLINED;
+    (void) dirfd;
+    (void) name;
+
+    if (ngx_http_cache_index_store_process_file(scan->store,
+            &scan->zone->zone_name, path, scan->zone->headers, log)
+            == NGX_ERROR) {
+        return NGX_ABORT;
     }
-
-    while ((entry = readdir(dir)) != NULL) {
-        if (ngx_strcmp(entry->d_name, ".") == 0
-                || ngx_strcmp(entry->d_name, "..") == 0) {
-            continue;
-        }
-
-        if (ngx_http_cache_index_join_path(cycle->log, path, entry->d_name, &child)
-                != NGX_OK) {
-            closedir(dir);
-            return NGX_ERROR;
-        }
-
-        if (entry->d_type == DT_DIR) {
-            if (ngx_http_cache_index_scan_recursive(store, zone, &child, cycle,
-                                                    min_mtime) == NGX_ERROR) {
-                ngx_free(child.data);
-                closedir(dir);
-                return NGX_ERROR;
-            }
-            ngx_free(child.data);
-            continue;
-        }
-
-        if (entry->d_type != DT_REG && entry->d_type != DT_UNKNOWN) {
-            ngx_free(child.data);
-            continue;
-        }
-
-        if (min_mtime > 0) {
-            if (ngx_file_info(child.data, &fi) == NGX_FILE_ERROR) {
-                ngx_free(child.data);
-                continue;
-            }
-
-            if (ngx_file_mtime(&fi) <= min_mtime) {
-                ngx_free(child.data);
-                continue;
-            }
-        }
-
-        if (ngx_http_cache_index_store_process_file(store, &zone->zone_name,
-                &child, zone->headers, cycle->log) == NGX_ERROR) {
-            ngx_free(child.data);
-            closedir(dir);
-            return NGX_ERROR;
-        }
-
-        ngx_free(child.data);
-    }
-
-    closedir(dir);
 
     return NGX_OK;
 }
@@ -617,8 +593,7 @@ ngx_http_cache_index_init_runtime(ngx_cycle_t *cycle,
     /*
      * Attempt bootstrap now.  If the cache loader is still cold, some zones
      * will be deferred (NGX_AGAIN).  In that case schedule a timer to retry
-     * every second until the loader finishes warming up.  A hard error
-     * (NGX_ERROR) is fatal and propagated to abort process init.
+     * every second until the loader finishes warming up.
      */
     rc = ngx_http_cache_index_try_bootstrap_zones(cycle, pmcf);
     if (rc == NGX_ERROR) {
@@ -629,7 +604,10 @@ ngx_http_cache_index_init_runtime(ngx_cycle_t *cycle,
         ngx_http_cache_index_watch_runtime.bootstrap_ev.handler =
             ngx_http_cache_index_bootstrap_timer_handler;
         ngx_http_cache_index_watch_runtime.bootstrap_ev.log = cycle->log;
-        ngx_http_cache_index_watch_runtime.bootstrap_ev.data = NULL;
+        /* Timer debug logging reads the descriptor of a connection. */
+        ngx_http_cache_index_dummy_connection.fd = (ngx_socket_t) -1;
+        ngx_http_cache_index_watch_runtime.bootstrap_ev.data =
+            &ngx_http_cache_index_dummy_connection;
         ngx_add_timer(&ngx_http_cache_index_watch_runtime.bootstrap_ev, 1000);
     }
 
@@ -658,23 +636,6 @@ ngx_http_cache_index_shutdown_runtime(void) {
 
     ngx_memzero(&ngx_http_cache_index_watch_runtime,
                 sizeof(ngx_http_cache_index_watch_runtime));
-}
-
-static ngx_int_t
-ngx_http_cache_index_join_path(ngx_log_t *log, ngx_str_t *base, const char *name,
-                               ngx_str_t *out) {
-    size_t  name_len;
-
-    name_len = ngx_strlen(name);
-    out->len = base->len + 1 + name_len;
-    out->data = ngx_alloc(out->len + 1, log);
-    if (out->data == NULL) {
-        return NGX_ERROR;
-    }
-
-    ngx_snprintf(out->data, out->len + 1, "%V/%s%Z", base, name);
-
-    return NGX_OK;
 }
 
 static ngx_int_t
@@ -837,13 +798,27 @@ ngx_http_cache_index_try_bootstrap_zones(ngx_cycle_t *cycle,
             return NGX_ERROR;
         }
 
+        /* A zone that lost entries stays unready until it is recreated. */
+        if (state.incomplete) {
+            continue;
+        }
+
         if (state.bootstrap_complete) {
             ngx_http_cache_index_zone_state_cache_set(zone[i].cache, &state);
             continue;
         }
 
+        /*
+         * A zone that cannot be indexed, usually because the index zone is
+         * too small, stays unready: tag purges are declined and wildcard
+         * purges walk the cache.  It must not stop the process.
+         */
         if (ngx_http_cache_index_bootstrap_zone(writer, &zone[i], cycle) != NGX_OK) {
-            return NGX_ERROR;
+            ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
+                          "cache_tag bootstrap failed for zone \"%V\", "
+                          "consider a larger cache_pilot_index_zone_size",
+                          &zone[i].zone_name);
+            continue;
         }
 
         state.bootstrap_complete = 0;

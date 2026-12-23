@@ -241,7 +241,7 @@ PURGE /proxy_wild_json/pass*
 --- error_code: 200
 --- response_headers
 Content-Type: application/json
---- response_body_like: \{\"key\": \"\/proxy_wild_json\/pass\*\", \"cache_pilot\": \{\"purge_path\": \"filesystem-fallback\", \"purged\": \{\"exact\": \{\"hard\": 0, \"soft\": 0\}, \"wildcard\": \{\"hard\": 2, \"soft\": 0\}, \"tag\": \{\"hard\": 0, \"soft\": 0\}, \"all\": \{\"hard\": 0, \"soft\": 0\}\}\}\}
+--- response_body_like: \{\"key\": \"\/proxy_wild_json\/pass\*\", \"cache_pilot\": \{\"purge_path\": \"key-prefix-index\", \"purged\": \{\"exact\": \{\"hard\": 0, \"soft\": 0\}, \"wildcard\": \{\"hard\": 2, \"soft\": 0\}, \"tag\": \{\"hard\": 0, \"soft\": 0\}, \"all\": \{\"hard\": 0, \"soft\": 0\}\}\}\}
 --- timeout: 10
 --- no_error_log eval
 qr/\[(warn|error|crit|alert|emerg)\]/

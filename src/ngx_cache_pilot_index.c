@@ -37,7 +37,7 @@ ngx_http_cache_index_headers_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf
 
 ngx_flag_t
 ngx_http_cache_index_location_enabled(ngx_http_cache_pilot_loc_conf_t *cplcf) {
-    return cplcf->cache_index && cplcf->cache_tag_headers != NULL;
+    return cplcf->cache_index == 1 && cplcf->cache_tag_headers != NULL;
 }
 
 ngx_int_t
