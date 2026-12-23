@@ -2,6 +2,10 @@
 
 ## UNRELEASED
 
+## 2.1.1 - 2026-12-23
+
+Restart nginx after upgrading: a reload keeps the old module loaded.
+
 ### Added
 
 - `unknown` count in the cache entry stats: entries loaded from disk and not stored or served since.
