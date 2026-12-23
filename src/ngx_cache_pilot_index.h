@@ -86,7 +86,8 @@ typedef enum {
     NGX_HTTP_CACHE_PILOT_DECLINE_ZONE_NOT_REGISTERED,
     NGX_HTTP_CACHE_PILOT_DECLINE_READER_UNAVAILABLE,
     NGX_HTTP_CACHE_PILOT_DECLINE_INDEX_NOT_READY,
-    NGX_HTTP_CACHE_PILOT_DECLINE_NOT_FOUND
+    NGX_HTTP_CACHE_PILOT_DECLINE_NOT_FOUND,
+    NGX_HTTP_CACHE_PILOT_DECLINE_NO_TAGS
 } ngx_http_cache_pilot_decline_reason_e;
 
 typedef struct {
@@ -122,6 +123,9 @@ typedef struct {
 
 typedef struct {
     ngx_uint_t             alloc_failures;
+    ngx_uint_t             entries;
+    size_t                 free_bytes;
+    ngx_flag_t             incomplete;
 } ngx_http_cache_index_store_stats_t;
 
 typedef struct {
@@ -141,6 +145,8 @@ struct ngx_http_cache_index_zone_s {
 
 #if (NGX_LINUX)
 
+#include "ngx_cache_pilot_walk.h"
+
 typedef struct {
     ngx_flag_t                    bootstrap_complete;
     time_t                        last_bootstrap_at;
@@ -159,12 +165,18 @@ typedef struct {
 
 #define NGX_HTTP_CACHE_TAG_MAX_TOKENS_PER_SCAN  1000
 
+/* Files handled per event loop iteration by scans and purges. */
+#define NGX_HTTP_CACHE_PILOT_BATCH              100
+
 typedef struct {
     ngx_uint_t                    initialized;
     ngx_cycle_t                  *cycle;
     ngx_rbtree_t                  zone_index;
     ngx_rbtree_node_t             zone_sentinel;
     ngx_event_t                   bootstrap_ev;
+    ngx_event_t                   sweep_ev;
+    ngx_uint_t                    bootstrap_zone;
+    ngx_http_cache_pilot_walker_t *walker;
 } ngx_http_cache_index_watch_runtime_t;
 
 typedef struct {
@@ -197,6 +209,9 @@ ngx_int_t ngx_http_cache_index_request_headers(ngx_http_request_t *r,
 ngx_int_t ngx_http_cache_index_extract_tokens(ngx_pool_t *pool, u_char *value,
         size_t len, ngx_array_t *tags,
         ngx_log_t *log);
+ngx_int_t ngx_http_cache_index_extract_header(ngx_pool_t *pool,
+        ngx_str_t *name, u_char *value, size_t len, ngx_array_t *tags,
+        ngx_log_t *log);
 ngx_int_t ngx_http_cache_index_register_cache(ngx_conf_t *cf,
         ngx_http_file_cache_t *cache,
         ngx_array_t *headers);
@@ -210,6 +225,14 @@ ngx_int_t ngx_http_cache_pilot_by_path(ngx_http_file_cache_t *cache,
                                        ngx_str_t *path, ngx_flag_t soft,
                                        ngx_log_t *log);
 
+ngx_int_t ngx_http_cache_pilot_purge_indexed_tags(ngx_http_request_t *r,
+        ngx_http_file_cache_t *cache, ngx_http_cache_index_zone_t *zone,
+        ngx_http_cache_index_store_t *reader, ngx_array_t *paths,
+        ngx_flag_t soft);
+ngx_int_t ngx_http_cache_pilot_purge_scanned_tags(ngx_http_request_t *r,
+        ngx_http_file_cache_t *cache, ngx_http_cache_index_zone_t *zone,
+        ngx_array_t *tags, ngx_flag_t soft);
+
 #if (NGX_LINUX)
 ngx_int_t ngx_http_cache_index_store_init_conf(
     ngx_conf_t *cf, ngx_http_cache_pilot_main_conf_t *pmcf);
@@ -220,7 +243,7 @@ ngx_http_cache_index_store_t *ngx_http_cache_index_store_open_reader(
 ngx_int_t ngx_http_cache_index_store_upsert_file_meta(
     ngx_http_cache_index_store_t *store, ngx_str_t *zone_name, ngx_str_t *path,
     ngx_str_t *cache_key_text, time_t mtime, off_t size, ngx_array_t *tags,
-    ngx_log_t *log);
+    ngx_flag_t live, ngx_log_t *log);
 ngx_int_t ngx_http_cache_index_store_collect_paths_by_exact_key(
     ngx_http_cache_index_store_t *store, ngx_pool_t *pool, ngx_str_t *zone_name,
     ngx_str_t *key_text, ngx_array_t **paths, ngx_log_t *log);
@@ -243,8 +266,13 @@ ngx_int_t ngx_http_cache_index_store_set_zone_state(
     ngx_http_cache_index_store_t *store, ngx_str_t *zone_name,
     ngx_http_cache_index_zone_state_t *state, ngx_log_t *log);
 ngx_int_t ngx_http_cache_index_store_process_file(
-    ngx_http_cache_index_store_t *store, ngx_str_t *zone_name, ngx_str_t *path,
-    ngx_array_t *headers, ngx_log_t *log);
+    ngx_http_cache_index_store_t *store, ngx_str_t *zone_name, int dirfd,
+    const char *name, ngx_str_t *path, ngx_array_t *headers, ngx_log_t *log);
+ngx_int_t ngx_http_cache_index_store_file_tags(ngx_pool_t *pool, int dirfd,
+        const char *name, ngx_str_t *path, ngx_array_t *headers,
+        ngx_array_t **tags, ngx_log_t *log);
+void ngx_http_cache_index_store_sweep(ngx_http_cache_index_store_t *store,
+                                      ngx_str_t *zone_name, ngx_uint_t limit);
 ngx_int_t ngx_http_cache_index_store_runtime_init(
     ngx_cycle_t *cycle, ngx_http_cache_pilot_main_conf_t *pmcf,
     ngx_flag_t owner);
@@ -261,9 +289,6 @@ ngx_flag_t ngx_http_cache_index_zone_bootstrap_complete_sync(
     ngx_http_cache_pilot_main_conf_t *pmcf,
     ngx_http_file_cache_t *cache,
     ngx_log_t *log);
-ngx_int_t ngx_http_cache_index_bootstrap_zone(
-    ngx_http_cache_index_store_t *store, ngx_http_cache_index_zone_t *zone,
-    ngx_cycle_t *cycle);
 ngx_int_t ngx_http_cache_index_init_runtime(ngx_cycle_t *cycle,
         ngx_http_cache_pilot_main_conf_t *pmcf);
 ngx_int_t ngx_http_cache_index_flush_pending(ngx_cycle_t *cycle);
